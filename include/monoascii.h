@@ -1,0 +1,249 @@
+#ifndef MONOASCII_H
+#define MONOASCII_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    MA_OK = 0,
+    MA_ERR_ARG = 1,
+    MA_ERR_IO = 2,
+    MA_ERR_FORMAT = 3,
+    MA_ERR_MEM = 4,
+    MA_ERR_FONT = 5,
+    MA_ERR_INTERNAL = 6
+} MaError;
+
+typedef enum {
+    MA_FIT_COVER = 0,
+    MA_FIT_CONTAIN = 1,
+    MA_FIT_STRETCH = 2
+} MaFitMode;
+
+typedef enum {
+    MA_GRAVITY_CENTER = 0,
+    MA_GRAVITY_TOP = 1,
+    MA_GRAVITY_BOTTOM = 2,
+    MA_GRAVITY_LEFT = 3,
+    MA_GRAVITY_RIGHT = 4
+} MaGravity;
+
+typedef enum {
+    MA_MODE_AUTO = 0,
+    MA_MODE_HYBRID = 1,
+    MA_MODE_PURE = 2,
+    MA_MODE_TONAL = 3,
+    MA_MODE_EDGE = 4,
+    MA_MODE_INK = 5
+} MaRenderMode;
+
+typedef enum {
+    MA_CHARSET_STANDARD = 0,
+    MA_CHARSET_FULL = 1,
+    MA_CHARSET_MINIMAL = 2,
+    MA_CHARSET_EDITORIAL = 3,
+    MA_CHARSET_BLOCKS = 4,
+    MA_CHARSET_CUSTOM = 5
+} MaCharsetPreset;
+
+typedef enum {
+    MA_OUT_AUTO = 0,
+    MA_OUT_PNG = 1,
+    MA_OUT_JPEG = 2,
+    MA_OUT_WEBP = 3,
+    MA_OUT_TXT = 4,
+    MA_OUT_ANSI = 5,
+    MA_OUT_SVG = 6,
+    MA_OUT_PPM = 7
+} MaOutputFormat;
+
+typedef struct {
+    const char *name;
+    const char *description;
+    uint8_t fg[3];
+    uint8_t bg[3];
+} MaTheme;
+
+typedef struct {
+    int width;                  /* 0 = auto-detect display (fallback 1920) */
+    int height;                 /* 0 = auto-detect display (fallback 1080) */
+    const char *font_name;      /* Fontconfig name or file path; NULL = auto monospace */
+    int font_size;              /* Pixel height (default 14); 0 if driven by cols */
+    int cols;                   /* Target columns (0 = derived from font_size) */
+    float line_height;          /* Tightness multiplier (default 1.0) */
+
+    MaFitMode fit;
+    MaGravity gravity;
+    float focus_x;              /* -1.0 = derive from gravity; 0..1 overrides */
+    float focus_y;
+
+    MaRenderMode mode;
+    MaCharsetPreset charset;
+    const char *custom_chars;
+
+    uint8_t fg[3];
+    uint8_t bg[3];
+    bool invert;
+
+    float contrast;             /* Default 1.12 */
+    float brightness;           /* Default 0.0 (-0.5..0.5) */
+    float gamma;                /* Default 1.0 */
+    float clahe;                /* Local contrast blend 0..1 (default 0.38) */
+    float sharpness;            /* Pre-quantize unsharp boost 0..1.5 (default 0.35) */
+    float dither;               /* Error diffusion strength 0..1 (default 0.72) */
+    float shape_weight;         /* Sub-cell shape cost weight (default 0.58) */
+    float edge_weight;          /* Orientation alignment cost weight (default 0.62) */
+    float tone_floor;           /* Min fg intensity 0..1 in tonal/hybrid (default 0.24) */
+    float edge_boost;           /* Extra luminance lift on strong edges (default 0.28) */
+
+    float vignette;             /* Optional edge vignette 0..1 (default 0.0) */
+    float bloom;                /* Optional phosphor glow 0..1 (default 0.0) */
+    float grain;                /* Optional subtle monochrome film grain 0..1 (default 0.0) */
+
+    MaOutputFormat out_format;
+    int jpeg_quality;           /* 1..100, default 95 */
+    bool preview_ansi;
+    bool verbose;
+} MaConfig;
+
+typedef struct {
+    int width;
+    int height;
+    uint8_t *rgba;              /* Non-premultiplied RGBA, width * height * 4 */
+} MaImage;
+
+typedef struct {
+    uint32_t codepoint;
+    uint8_t *bitmap;            /* cell_w * cell_h grayscale alpha */
+    float raw_density;          /* Mean raw alpha in cell [0..1] */
+    float density;              /* Normalized perceptual glyph weight [0..1] */
+    float shape[6];             /* 2x3 Gaussian zone normalized coverages */
+    float ux;                   /* Double-angle tangent cos(2*theta) */
+    float uy;                   /* Double-angle tangent sin(2*theta) */
+    float coherence;            /* Orientation anisotropy [0..1] */
+} MaGlyph;
+
+typedef struct {
+    int cell_w;
+    int cell_h;
+    int baseline;
+    int px_size;
+    char font_path[512];
+    char family_name[128];
+    int count;
+    MaGlyph *glyphs;
+    float *zone_weights;        /* 6 * cell_w * cell_h normalized zone kernels */
+    float max_raw_density;
+} MaFontAtlas;
+
+typedef struct {
+    float *lum;                 /* Perceptual L* [0..1], grid_w * grid_h */
+    float *ink;                 /* Mapped ink target [0..1], grid_w * grid_h */
+    float *alpha;               /* Mask [0..1], grid_w * grid_h */
+    float *grad_mag;            /* Full-res Scharr magnitude, grid_w * grid_h */
+    float *jxx;                 /* Structure tensor xx, grid_w * grid_h */
+    float *jxy;                 /* Structure tensor xy, grid_w * grid_h */
+    float *jyy;                 /* Structure tensor yy, grid_w * grid_h */
+    int grid_w;
+    int grid_h;
+    MaRenderMode resolved_mode;
+    bool source_is_light_paper;
+} MaWorkField;
+
+typedef struct {
+    uint16_t glyph_idx;
+    uint32_t codepoint;
+    uint8_t intensity;          /* 0..255 foreground modulation */
+    uint8_t r, g, b;            /* Computed glyph RGB */
+} MaGridCell;
+
+typedef struct {
+    int cols;
+    int rows;
+    int cell_w;
+    int cell_h;
+    int pad_x;
+    int pad_y;
+    int out_w;
+    int out_h;
+    uint8_t bg[3];
+    MaGridCell *cells;
+} MaGrid;
+
+typedef struct {
+    int src_w;
+    int src_h;
+    int out_w;
+    int out_h;
+    int cols;
+    int rows;
+    int cell_w;
+    int cell_h;
+    MaRenderMode resolved_mode;
+    double decode_ms;
+    double prep_ms;
+    double match_ms;
+    double render_ms;
+    double encode_ms;
+    double total_ms;
+} MaStats;
+
+/* Configuration & presets */
+void ma_config_default(MaConfig *cfg);
+const char *ma_strerror(MaError err);
+const MaTheme *ma_find_theme(const char *name);
+const MaTheme *ma_list_themes(size_t *count);
+bool ma_apply_preset(MaConfig *cfg, const char *preset_name);
+const char *ma_preset_help(void);
+uint32_t *ma_build_charset(MaCharsetPreset preset, const char *custom, int *out_count);
+MaOutputFormat ma_infer_format(const char *path);
+void ma_detect_screen_size(int *out_w, int *out_h);
+
+/* Image I/O */
+MaError ma_image_load(const char *path, int hint_w, int hint_h, MaImage *out);
+MaError ma_image_save_png(const char *path, const MaImage *img);
+MaError ma_image_save_jpeg(const char *path, const MaImage *img, int quality);
+MaError ma_image_save_webp(const char *path, const MaImage *img);
+MaError ma_image_save_ppm(const char *path, const MaImage *img);
+void ma_image_free(MaImage *img);
+
+/* Font & Glyph Atlas */
+MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
+                            const uint32_t *codepoints, int num_codepoints,
+                            MaFontAtlas *out);
+void ma_font_atlas_free(MaFontAtlas *atlas);
+
+/* Preprocessing & Feature Extraction */
+MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
+                      int grid_w, int grid_h,
+                      float focus_x, float focus_y,
+                      MaWorkField *out);
+void ma_work_field_free(MaWorkField *wf);
+
+/* Matching, Rendering, Export */
+MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
+                      const MaConfig *cfg, int cols, int rows,
+                      int pad_x, int pad_y, int out_w, int out_h,
+                      MaGrid *out);
+void ma_grid_free(MaGrid *grid);
+
+MaError ma_render_image(const MaGrid *grid, const MaFontAtlas *atlas,
+                        const MaConfig *cfg, MaImage *out);
+MaError ma_export_text(const char *path, const MaGrid *grid);
+MaError ma_export_ansi(const char *path, const MaGrid *grid, bool to_stdout);
+MaError ma_export_svg(const char *path, const MaGrid *grid, const MaFontAtlas *atlas);
+
+/* High-level pipeline */
+MaError ma_process_file(const char *in_path, const char *out_path,
+                        const MaConfig *cfg, MaStats *stats);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MONOASCII_H */

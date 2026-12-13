@@ -1,0 +1,800 @@
+#include "monoascii.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static inline float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline float lerpf(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+static size_t encode_utf8(uint32_t cp, char out[5]) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        out[1] = '\0';
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        out[2] = '\0';
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        out[3] = '\0';
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    out[4] = '\0';
+    return 4;
+}
+
+typedef struct {
+    float t_raw;
+    float alpha;
+    float shape[6];
+    float shape_gate;
+    float edge_str;
+    float coh;
+    float ux;
+    float uy;
+} CellFeat;
+
+MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
+                      const MaConfig *cfg, int cols, int rows,
+                      int pad_x, int pad_y, int out_w, int out_h,
+                      MaGrid *out) {
+    if (!wf || !atlas || !cfg || !out || cols <= 0 || rows <= 0 ||
+        atlas->count <= 0 || !atlas->zone_weights) {
+        return MA_ERR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+
+    int cw = atlas->cell_w;
+    int ch = atlas->cell_h;
+    int gw = wf->grid_w;
+    int gh = wf->grid_h;
+    if (gw < cols * cw || gh < rows * ch) return MA_ERR_ARG;
+
+    size_t n_cells = (size_t)cols * (size_t)rows;
+    MaGridCell *cells = calloc(n_cells, sizeof(MaGridCell));
+    CellFeat *feats = calloc(n_cells, sizeof(CellFeat));
+    float *err_curr = calloc((size_t)cols, sizeof(float));
+    float *err_next = calloc((size_t)cols, sizeof(float));
+    if (!cells || !feats || !err_curr || !err_next) {
+        free(cells); free(feats); free(err_curr); free(err_next);
+        return MA_ERR_MEM;
+    }
+
+    size_t cell_px = (size_t)cw * (size_t)ch;
+    const float *zw = atlas->zone_weights;
+
+    /* 1. Extract per-cell tone, shape[6], and structure-tensor orientation */
+    for (int gy = 0; gy < rows; gy++) {
+        int py0 = gy * ch;
+        for (int gx = 0; gx < cols; gx++) {
+            int px0 = gx * cw;
+            CellFeat *f = &feats[(size_t)gy * cols + gx];
+
+            double sum_ink = 0.0, sum_a = 0.0;
+            double sum_xx = 0.0, sum_xy = 0.0, sum_yy = 0.0;
+            float peak_g = 0.0f;
+            double z_acc[6] = {0};
+
+            for (int cy = 0; cy < ch; cy++) {
+                size_t row_off = (size_t)(py0 + cy) * (size_t)gw + (size_t)px0;
+                size_t z_row = (size_t)cy * (size_t)cw;
+                for (int cx = 0; cx < cw; cx++) {
+                    size_t idx = row_off + (size_t)cx;
+                    float v = wf->ink[idx];
+                    float a = wf->alpha[idx];
+                    float gm = wf->grad_mag[idx];
+
+                    sum_ink += v;
+                    sum_a += a;
+                    sum_xx += wf->jxx[idx];
+                    sum_xy += wf->jxy[idx];
+                    sum_yy += wf->jyy[idx];
+                    if (gm > peak_g) peak_g = gm;
+
+                    size_t zp = z_row + (size_t)cx;
+                    for (int z = 0; z < 6; z++) {
+                        z_acc[z] += (double)v * (double)zw[(size_t)z * cell_px + zp];
+                    }
+                }
+            }
+
+            f->t_raw = clampf((float)(sum_ink / (double)cell_px), 0.0f, 1.0f);
+            f->alpha = clampf((float)(sum_a / (double)cell_px), 0.0f, 1.0f);
+
+            float smin = (float)z_acc[0], smax = (float)z_acc[0];
+            for (int z = 0; z < 6; z++) {
+                float sz = (float)z_acc[z];
+                f->shape[z] = sz;
+                if (sz < smin) smin = sz;
+                if (sz > smax) smax = sz;
+            }
+            float sspan = smax - smin;
+            f->shape_gate = clampf((sspan - 0.02f) * 3.0f, 0.0f, 1.0f);
+            if (sspan > 0.015f) {
+                for (int z = 0; z < 6; z++) {
+                    f->shape[z] = (f->shape[z] - smin) / sspan;
+                }
+            } else {
+                for (int z = 0; z < 6; z++) {
+                    f->shape[z] = 0.5f;
+                }
+            }
+
+            /* Structure tensor orientation & coherence */
+            double trace = sum_xx + sum_yy;
+            /* Noise floor gate ignores faint compression ringing in flat black/white areas */
+            float clean_g = (peak_g > 0.045f) ? (peak_g - 0.045f) : 0.0f;
+            f->edge_str = clampf(clean_g * 2.4f, 0.0f, 1.0f);
+            if (trace > 0.0025) {
+                double diff = sum_xx - sum_yy;
+                double disc = sqrt(diff * diff + 4.0 * sum_xy * sum_xy);
+                double l1 = 0.5 * (trace + disc);
+                double l2 = 0.5 * (trace - disc);
+                f->coh = (float)((l1 - l2) / (l1 + l2 + 1e-9));
+                double len = hypot(diff, 2.0 * sum_xy);
+                if (len > 1e-9) {
+                    f->ux = (float)(-diff / len);
+                    f->uy = (float)(-(2.0 * sum_xy) / len);
+                } else {
+                    f->ux = 1.0f; f->uy = 0.0f; f->coh = 0.0f;
+                }
+            } else {
+                f->ux = 1.0f; f->uy = 0.0f; f->coh = 0.0f;
+            }
+        }
+    }
+
+    /* 2. Serpentine Error-Diffused Glyph Matching */
+    MaRenderMode rmode = wf->resolved_mode;
+    bool pure_binary = (rmode == MA_MODE_PURE);
+    bool tonal_only  = (rmode == MA_MODE_TONAL);
+
+    const MaGlyph *glyphs = atlas->glyphs;
+    int ng = atlas->count;
+
+    for (int gy = 0; gy < rows; gy++) {
+        memset(err_next, 0, (size_t)cols * sizeof(float));
+        bool rev = (gy & 1) != 0;
+        int start = rev ? (cols - 1) : 0;
+        int end = rev ? -1 : cols;
+        int dir = rev ? -1 : 1;
+
+        for (int gx = start; gx != end; gx += dir) {
+            const CellFeat *f = &feats[(size_t)gy * cols + gx];
+            MaGridCell *out_cell = &cells[(size_t)gy * cols + gx];
+
+            if (f->alpha < 0.08f) {
+                out_cell->glyph_idx = 0;
+                out_cell->codepoint = glyphs[0].codepoint;
+                out_cell->intensity = 0;
+                out_cell->r = cfg->bg[0];
+                out_cell->g = cfg->bg[1];
+                out_cell->b = cfg->bg[2];
+                continue;
+            }
+
+            float t_cell = clampf(f->t_raw + err_curr[gx], 0.0f, 1.0f);
+
+            /* Dead-black / blank paper cleanliness threshold unless crisp true edge runs through */
+            if (t_cell < 0.015f && f->edge_str < 0.34f) {
+                out_cell->glyph_idx = 0;
+                out_cell->codepoint = glyphs[0].codepoint;
+                out_cell->intensity = 0;
+                out_cell->r = cfg->bg[0];
+                out_cell->g = cfg->bg[1];
+                out_cell->b = cfg->bg[2];
+                /* Diffuse only genuine tone above dark floor */
+                float q_err = clampf(fmaxf(0.0f, t_cell - 0.004f) * cfg->dither * (1.0f - 0.7f * f->edge_str),
+                                     -0.25f, 0.25f);
+                if (gx + dir >= 0 && gx + dir < cols) err_curr[gx + dir] += q_err * (7.0f / 16.0f);
+                if (gy + 1 < rows) {
+                    if (gx - dir >= 0 && gx - dir < cols) err_next[gx - dir] += q_err * (3.0f / 16.0f);
+                    err_next[gx] += q_err * (5.0f / 16.0f);
+                    if (gx + dir >= 0 && gx + dir < cols) err_next[gx + dir] += q_err * (1.0f / 16.0f);
+                }
+                continue;
+            }
+
+            /* Interleaved Gradient Noise breaks smooth gradient plateaus without touching crisp edges */
+            float ign_raw = fmodf(52.9829189f * fmodf(0.06711056f * (float)gx + 0.00583715f * (float)gy, 1.0f), 1.0f);
+            float smooth_mask = (1.0f - f->edge_str) * (1.0f - f->shape_gate);
+            float t_match = clampf(t_cell + (ign_raw - 0.5f) * 0.055f * cfg->dither * smooth_mask, 0.0f, 1.0f);
+
+            float fg_t = 1.0f;
+            float b_target = t_match;
+
+            if (!pure_binary) {
+                float fl = clampf(cfg->tone_floor, 0.05f, 1.0f);
+                fg_t = fl + (1.0f - fl) * powf(t_cell, 0.48f);
+                /* Lift foreground legibility along strong edges */
+                float edge_lift = fl + (1.0f - fl) * clampf(f->edge_str * (0.45f + cfg->edge_boost), 0.0f, 1.0f);
+                if (edge_lift > fg_t) fg_t = edge_lift;
+                fg_t = clampf(fg_t, 0.05f, 1.0f);
+                /* Energy-preserving density compensation */
+                b_target = clampf(t_match / fg_t, 0.0f, 1.0f);
+            }
+
+            float w_tone = 1.0f;
+            float w_shape = tonal_only ? 0.06f : (cfg->shape_weight * f->shape_gate);
+            float w_orient = tonal_only ? 0.0f : (cfg->edge_weight * f->edge_str * f->coh);
+            if (rmode == MA_MODE_EDGE) {
+                w_shape *= 1.35f;
+                w_orient *= 1.45f;
+            }
+
+            int prev_gx = gx - dir;
+            int prev_idx = (prev_gx >= 0 && prev_gx < cols)
+                ? (int)cells[(size_t)gy * cols + prev_gx].glyph_idx : -1;
+            int above_idx = (gy > 0)
+                ? (int)cells[(size_t)(gy - 1) * cols + gx].glyph_idx : -1;
+
+            int best_idx = 0;
+            float best_cost = 1e30f;
+
+            for (int gi = 0; gi < ng; gi++) {
+                const MaGlyph *g = &glyphs[gi];
+                float dt = b_target - g->density;
+                float cost = w_tone * (dt * dt);
+
+                if (w_shape > 0.01f) {
+                    float ds = 0.0f;
+                    for (int z = 0; z < 6; z++) {
+                        float d = f->shape[z] - g->shape[z];
+                        ds += d * d;
+                    }
+                    cost += w_shape * (ds * (1.0f / 6.0f));
+                }
+
+                if (w_orient > 0.02f) {
+                    float dot2 = f->ux * g->ux + f->uy * g->uy; /* cos(2*(theta - theta_g)) */
+                    float align = 0.5f + 0.5f * dot2;           /* 1 = aligned, 0 = orthogonal */
+                    float e_ori = 1.0f - g->coherence * align;
+                    cost += w_orient * e_ori;
+                }
+
+                /* Prefer calm isotropic glyphs in featureless flat regions; save slashes/bars for edges & texture */
+                if (smooth_mask > 0.25f && gi > 0) {
+                    cost += 0.014f * smooth_mask * g->coherence;
+                }
+
+                /* Gentle anti-banding tie-breaker only in featureless gradients (never on edges/lines) */
+                if (smooth_mask > 0.4f && gi > 0) {
+                    if (gi == prev_idx) cost += 0.00045f * smooth_mask;
+                    if (gi == above_idx) cost += 0.00035f * smooth_mask;
+                }
+
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_idx = gi;
+                }
+            }
+
+            float achieved = pure_binary
+                ? glyphs[best_idx].density
+                : (glyphs[best_idx].density * fg_t);
+            float q_err = clampf(t_cell - achieved, -0.30f, 0.30f) * cfg->dither * (1.0f - 0.70f * f->edge_str);
+
+            if (gx + dir >= 0 && gx + dir < cols) err_curr[gx + dir] += q_err * (7.0f / 16.0f);
+            if (gy + 1 < rows) {
+                if (gx - dir >= 0 && gx - dir < cols) err_next[gx - dir] += q_err * (3.0f / 16.0f);
+                err_next[gx] += q_err * (5.0f / 16.0f);
+                if (gx + dir >= 0 && gx + dir < cols) err_next[gx + dir] += q_err * (1.0f / 16.0f);
+            }
+
+            out_cell->glyph_idx = (uint16_t)best_idx;
+            out_cell->codepoint = glyphs[best_idx].codepoint;
+            out_cell->intensity = (uint8_t)roundf(fg_t * 255.0f);
+            out_cell->r = (uint8_t)roundf(lerpf((float)cfg->bg[0], (float)cfg->fg[0], fg_t));
+            out_cell->g = (uint8_t)roundf(lerpf((float)cfg->bg[1], (float)cfg->fg[1], fg_t));
+            out_cell->b = (uint8_t)roundf(lerpf((float)cfg->bg[2], (float)cfg->fg[2], fg_t));
+        }
+
+        float *tmp = err_curr;
+        err_curr = err_next;
+        err_next = tmp;
+    }
+
+    free(feats);
+    free(err_curr);
+    free(err_next);
+
+    out->cols = cols;
+    out->rows = rows;
+    out->cell_w = cw;
+    out->cell_h = ch;
+    out->pad_x = pad_x;
+    out->pad_y = pad_y;
+    out->out_w = out_w;
+    out->out_h = out_h;
+    memcpy(out->bg, cfg->bg, 3);
+    out->cells = cells;
+    return MA_OK;
+}
+
+void ma_grid_free(MaGrid *grid) {
+    if (!grid) return;
+    free(grid->cells);
+    memset(grid, 0, sizeof(*grid));
+}
+
+/* Fast separable 9-tap Gaussian-like blur for optional phosphor bloom */
+static void bloom_blur(float *buf, float *tmp, int w, int h) {
+    static const float K[5] = { 0.227027f, 0.194594f, 0.121622f, 0.054054f, 0.016216f };
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < h; y++) {
+            const float *s = buf + (size_t)y * w * 3;
+            float *d = tmp + (size_t)y * w * 3;
+            for (int x = 0; x < w; x++) {
+                float r = s[x * 3 + 0] * K[0];
+                float g = s[x * 3 + 1] * K[0];
+                float b = s[x * 3 + 2] * K[0];
+                for (int k = 1; k <= 4; k++) {
+                    int xl = (x - k >= 0) ? (x - k) : 0;
+                    int xr = (x + k < w) ? (x + k) : (w - 1);
+                    r += (s[xl * 3 + 0] + s[xr * 3 + 0]) * K[k];
+                    g += (s[xl * 3 + 1] + s[xr * 3 + 1]) * K[k];
+                    b += (s[xl * 3 + 2] + s[xr * 3 + 2]) * K[k];
+                }
+                d[x * 3 + 0] = r; d[x * 3 + 1] = g; d[x * 3 + 2] = b;
+            }
+        }
+        for (int y = 0; y < h; y++) {
+            float *d = buf + (size_t)y * w * 3;
+            for (int x = 0; x < w; x++) {
+                const float *s0 = tmp + ((size_t)y * w + x) * 3;
+                float r = s0[0] * K[0], g = s0[1] * K[0], b = s0[2] * K[0];
+                for (int k = 1; k <= 4; k++) {
+                    int yt = (y - k >= 0) ? (y - k) : 0;
+                    int yb = (y + k < h) ? (y + k) : (h - 1);
+                    const float *st = tmp + ((size_t)yt * w + x) * 3;
+                    const float *sb = tmp + ((size_t)yb * w + x) * 3;
+                    r += (st[0] + sb[0]) * K[k];
+                    g += (st[1] + sb[1]) * K[k];
+                    b += (st[2] + sb[2]) * K[k];
+                }
+                d[x * 3 + 0] = r; d[x * 3 + 1] = g; d[x * 3 + 2] = b;
+            }
+        }
+    }
+}
+
+MaError ma_render_image(const MaGrid *grid, const MaFontAtlas *atlas,
+                        const MaConfig *cfg, MaImage *out) {
+    if (!grid || !atlas || !cfg || !out || !grid->cells) return MA_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+
+    int W = grid->out_w;
+    int H = grid->out_h;
+    size_t npx = (size_t)W * (size_t)H;
+    uint8_t *rgba = malloc(npx * 4);
+    if (!rgba) return MA_ERR_MEM;
+
+    /* Precompute sRGB <-> linear LUTs for gamma-accurate font stroke blending */
+    float s2l[256];
+    for (int i = 0; i < 256; i++) {
+        float c = (float)i / 255.0f;
+        s2l[i] = (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+    }
+    uint8_t l2s[4096];
+    for (int i = 0; i < 4096; i++) {
+        float l = (float)i / 4095.0f;
+        float s = (l <= 0.0031308f) ? (12.92f * l) : (1.055f * powf(l, 1.0f / 2.4f) - 0.055f);
+        int v = (int)(clampf(s, 0.0f, 1.0f) * 255.0f + 0.5f);
+        l2s[i] = (uint8_t)v;
+    }
+
+    float bg_lr = s2l[grid->bg[0]];
+    float bg_lg = s2l[grid->bg[1]];
+    float bg_lb = s2l[grid->bg[2]];
+
+    /* Work in linear RGB if bloom or vignette is requested, else direct LUT fast path */
+    bool need_lin_canvas = (cfg->bloom > 0.005f || cfg->vignette > 0.005f);
+    float *lin_buf = NULL;
+    if (need_lin_canvas) {
+        lin_buf = malloc(npx * 3 * sizeof(float));
+        if (!lin_buf) { free(rgba); return MA_ERR_MEM; }
+        for (size_t i = 0; i < npx; i++) {
+            lin_buf[i * 3 + 0] = bg_lr;
+            lin_buf[i * 3 + 1] = bg_lg;
+            lin_buf[i * 3 + 2] = bg_lb;
+        }
+    } else {
+        for (size_t i = 0; i < npx; i++) {
+            rgba[i * 4 + 0] = grid->bg[0];
+            rgba[i * 4 + 1] = grid->bg[1];
+            rgba[i * 4 + 2] = grid->bg[2];
+            rgba[i * 4 + 3] = 255;
+        }
+    }
+
+    int cw = grid->cell_w;
+    int ch = grid->cell_h;
+    for (int gy = 0; gy < grid->rows; gy++) {
+        int y0 = grid->pad_y + gy * ch;
+        for (int gx = 0; gx < grid->cols; gx++) {
+            const MaGridCell *cell = &grid->cells[(size_t)gy * grid->cols + gx];
+            if (cell->codepoint == ' ' || cell->intensity == 0) continue;
+            const uint8_t *bmp = atlas->glyphs[cell->glyph_idx].bitmap;
+            if (!bmp) continue;
+
+            int x0 = grid->pad_x + gx * cw;
+            float fg_lr = s2l[cell->r];
+            float fg_lg = s2l[cell->g];
+            float fg_lb = s2l[cell->b];
+
+            for (int cy = 0; cy < ch; cy++) {
+                int py = y0 + cy;
+                if (py < 0 || py >= H) continue;
+                const uint8_t *brow = bmp + (size_t)cy * cw;
+                if (need_lin_canvas) {
+                    float *dst = lin_buf + ((size_t)py * W + x0) * 3;
+                    for (int cx = 0; cx < cw; cx++) {
+                        int px = x0 + cx;
+                        if (px < 0 || px >= W) continue;
+                        uint8_t a = brow[cx];
+                        if (a == 0) continue;
+                        float af = (float)a / 255.0f;
+                        dst[cx * 3 + 0] = lerpf(bg_lr, fg_lr, af);
+                        dst[cx * 3 + 1] = lerpf(bg_lg, fg_lg, af);
+                        dst[cx * 3 + 2] = lerpf(bg_lb, fg_lb, af);
+                    }
+                } else {
+                    uint8_t *dst = rgba + ((size_t)py * W + x0) * 4;
+                    for (int cx = 0; cx < cw; cx++) {
+                        int px = x0 + cx;
+                        if (px < 0 || px >= W) continue;
+                        uint8_t a = brow[cx];
+                        if (a == 0) continue;
+                        float af = (float)a / 255.0f;
+                        float lr = lerpf(bg_lr, fg_lr, af);
+                        float lg = lerpf(bg_lg, fg_lg, af);
+                        float lb = lerpf(bg_lb, fg_lb, af);
+                        dst[cx * 4 + 0] = l2s[(int)(clampf(lr, 0.0f, 1.0f) * 4095.0f)];
+                        dst[cx * 4 + 1] = l2s[(int)(clampf(lg, 0.0f, 1.0f) * 4095.0f)];
+                        dst[cx * 4 + 2] = l2s[(int)(clampf(lb, 0.0f, 1.0f) * 4095.0f)];
+                    }
+                }
+            }
+        }
+    }
+
+    if (need_lin_canvas) {
+        if (cfg->bloom > 0.005f) {
+            float *glow = malloc(npx * 3 * sizeof(float));
+            float *tmp = malloc(npx * 3 * sizeof(float));
+            if (glow && tmp) {
+                for (size_t i = 0; i < npx; i++) {
+                    glow[i * 3 + 0] = fmaxf(0.0f, lin_buf[i * 3 + 0] - bg_lr);
+                    glow[i * 3 + 1] = fmaxf(0.0f, lin_buf[i * 3 + 1] - bg_lg);
+                    glow[i * 3 + 2] = fmaxf(0.0f, lin_buf[i * 3 + 2] - bg_lb);
+                }
+                bloom_blur(glow, tmp, W, H);
+                float amt = cfg->bloom * 0.70f;
+                for (size_t i = 0; i < npx * 3; i++) {
+                    lin_buf[i] = clampf(lin_buf[i] + glow[i] * amt, 0.0f, 1.0f);
+                }
+            }
+            free(glow);
+            free(tmp);
+        }
+
+        if (cfg->vignette > 0.005f) {
+            float half_w = 0.5f * W;
+            float half_h = 0.5f * H;
+            float vig = clampf(cfg->vignette, 0.0f, 1.0f);
+            for (int y = 0; y < H; y++) {
+                float dy = ((float)y + 0.5f - half_h) / half_h;
+                for (int x = 0; x < W; x++) {
+                    float dx = ((float)x + 0.5f - half_w) / half_w;
+                    float r2 = (dx * dx + dy * dy) * 0.5f;
+                    float fade = clampf(1.0f - vig * 0.55f * powf(r2, 1.3f), 0.25f, 1.0f);
+                    size_t idx = ((size_t)y * W + x) * 3;
+                    lin_buf[idx + 0] = lerpf(bg_lr, lin_buf[idx + 0], fade);
+                    lin_buf[idx + 1] = lerpf(bg_lg, lin_buf[idx + 1], fade);
+                    lin_buf[idx + 2] = lerpf(bg_lb, lin_buf[idx + 2], fade);
+                }
+            }
+        }
+
+        for (size_t i = 0; i < npx; i++) {
+            rgba[i * 4 + 0] = l2s[(int)(clampf(lin_buf[i * 3 + 0], 0.0f, 1.0f) * 4095.0f)];
+            rgba[i * 4 + 1] = l2s[(int)(clampf(lin_buf[i * 3 + 1], 0.0f, 1.0f) * 4095.0f)];
+            rgba[i * 4 + 2] = l2s[(int)(clampf(lin_buf[i * 3 + 2], 0.0f, 1.0f) * 4095.0f)];
+            rgba[i * 4 + 3] = 255;
+        }
+        free(lin_buf);
+    }
+
+    if (cfg->grain > 0.005f) {
+        uint32_t rng = 0x19582026u;
+        int amp = (int)roundf(clampf(cfg->grain, 0.0f, 1.0f) * 20.0f);
+        if (amp > 0) {
+            for (size_t i = 0; i < npx; i++) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                int delta = (int)(rng % (uint32_t)(2 * amp + 1)) - amp;
+                for (int c = 0; c < 3; c++) {
+                    int v = (int)rgba[i * 4 + c] + delta;
+                    rgba[i * 4 + c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                }
+            }
+        }
+    }
+
+    out->width = W;
+    out->height = H;
+    out->rgba = rgba;
+    return MA_OK;
+}
+
+MaError ma_export_text(const char *path, const MaGrid *grid) {
+    if (!path || !grid || !grid->cells) return MA_ERR_ARG;
+    FILE *fp = (strcmp(path, "-") == 0) ? stdout : fopen(path, "wb");
+    if (!fp) return MA_ERR_IO;
+
+    char utf8[5];
+    for (int gy = 0; gy < grid->rows; gy++) {
+        for (int gx = 0; gx < grid->cols; gx++) {
+            uint32_t cp = grid->cells[(size_t)gy * grid->cols + gx].codepoint;
+            size_t len = encode_utf8(cp, utf8);
+            fwrite(utf8, 1, len, fp);
+        }
+        fputc('\n', fp);
+    }
+    if (fp != stdout) fclose(fp);
+    return MA_OK;
+}
+
+MaError ma_export_ansi(const char *path, const MaGrid *grid, bool to_stdout) {
+    if (!grid || !grid->cells) return MA_ERR_ARG;
+    FILE *fp = to_stdout ? stdout : fopen(path, "wb");
+    if (!fp) return MA_ERR_IO;
+
+    char utf8[5];
+    for (int gy = 0; gy < grid->rows; gy++) {
+        fprintf(fp, "\x1b[48;2;%u;%u;%um", grid->bg[0], grid->bg[1], grid->bg[2]);
+        int last_r = -1, last_g = -1, last_b = -1;
+        for (int gx = 0; gx < grid->cols; gx++) {
+            const MaGridCell *c = &grid->cells[(size_t)gy * grid->cols + gx];
+            if (c->codepoint != ' ' && (c->r != last_r || c->g != last_g || c->b != last_b)) {
+                fprintf(fp, "\x1b[38;2;%u;%u;%um", c->r, c->g, c->b);
+                last_r = c->r; last_g = c->g; last_b = c->b;
+            }
+            size_t len = encode_utf8(c->codepoint, utf8);
+            fwrite(utf8, 1, len, fp);
+        }
+        fputs("\x1b[0m\n", fp);
+    }
+    if (!to_stdout && fp != stdout) fclose(fp);
+    return MA_OK;
+}
+
+MaError ma_export_svg(const char *path, const MaGrid *grid, const MaFontAtlas *atlas) {
+    if (!path || !grid || !atlas || !grid->cells) return MA_ERR_ARG;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return MA_ERR_IO;
+
+    fprintf(fp,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n"
+        "  <rect width=\"100%%\" height=\"100%%\" fill=\"#%02x%02x%02x\"/>\n"
+        "  <g font-family=\"'%s', monospace\" font-size=\"%dpx\" xml:space=\"preserve\">\n",
+        grid->out_w, grid->out_h, grid->out_w, grid->out_h,
+        grid->bg[0], grid->bg[1], grid->bg[2],
+        atlas->family_name[0] ? atlas->family_name : "monospace",
+        atlas->px_size);
+
+    char utf8[5];
+    for (int gy = 0; gy < grid->rows; gy++) {
+        int py = grid->pad_y + gy * grid->cell_h + atlas->baseline;
+        int run_start = -1;
+        uint8_t rr = 0, rg = 0, rb = 0;
+
+        for (int gx = 0; gx <= grid->cols; gx++) {
+            bool is_end = (gx == grid->cols);
+            const MaGridCell *c = is_end ? NULL : &grid->cells[(size_t)gy * grid->cols + gx];
+            bool visible = c && (c->codepoint != ' ') && (c->intensity > 0);
+            bool same = (run_start >= 0 && visible && c->r == rr && c->g == rg && c->b == rb);
+
+            if (run_start >= 0 && (!visible || !same)) {
+                int px = grid->pad_x + run_start * grid->cell_w;
+                fprintf(fp, "    <text x=\"%d\" y=\"%d\" fill=\"#%02x%02x%02x\">",
+                        px, py, rr, rg, rb);
+                for (int rx = run_start; rx < gx; rx++) {
+                    uint32_t cp = grid->cells[(size_t)gy * grid->cols + rx].codepoint;
+                    if (cp == '<') fputs("&lt;", fp);
+                    else if (cp == '>') fputs("&gt;", fp);
+                    else if (cp == '&') fputs("&amp;", fp);
+                    else {
+                        size_t len = encode_utf8(cp, utf8);
+                        fwrite(utf8, 1, len, fp);
+                    }
+                }
+                fputs("</text>\n", fp);
+                run_start = -1;
+            }
+            if (visible && run_start < 0) {
+                run_start = gx;
+                rr = c->r; rg = c->g; rb = c->b;
+            }
+        }
+    }
+
+    fputs("  </g>\n</svg>\n", fp);
+    fclose(fp);
+    return MA_OK;
+}
+
+static void resolve_focus(const MaConfig *cfg, float *fx, float *fy) {
+    *fx = 0.5f;
+    *fy = 0.5f;
+    switch (cfg->gravity) {
+    case MA_GRAVITY_TOP:    *fy = 0.0f; break;
+    case MA_GRAVITY_BOTTOM: *fy = 1.0f; break;
+    case MA_GRAVITY_LEFT:   *fx = 0.0f; break;
+    case MA_GRAVITY_RIGHT:  *fx = 1.0f; break;
+    default: break;
+    }
+    if (cfg->focus_x >= 0.0f && cfg->focus_x <= 1.0f) *fx = cfg->focus_x;
+    if (cfg->focus_y >= 0.0f && cfg->focus_y <= 1.0f) *fy = cfg->focus_y;
+}
+
+MaError ma_process_file(const char *in_path, const char *out_path,
+                        const MaConfig *cfg, MaStats *stats) {
+    if (!in_path || !out_path || !cfg) return MA_ERR_ARG;
+
+    double t_start = now_ms();
+    MaError err = MA_OK;
+
+    int out_w = cfg->width;
+    int out_h = cfg->height;
+    if (out_w <= 0 || out_h <= 0) {
+        int dw = 1920, dh = 1080;
+        ma_detect_screen_size(&dw, &dh);
+        if (out_w <= 0) out_w = dw;
+        if (out_h <= 0) out_h = dh;
+    }
+
+    int charset_cnt = 0;
+    uint32_t *cps = ma_build_charset(cfg->charset, cfg->custom_chars, &charset_cnt);
+    if (!cps) return MA_ERR_MEM;
+
+    /* Determine font pixel size (either explicit font_size or derived from cols) */
+    int px_size = (cfg->font_size > 0) ? cfg->font_size : 14;
+    MaFontAtlas atlas = {0};
+
+    if (cfg->cols > 0) {
+        MaFontAtlas probe = {0};
+        err = ma_font_build_atlas(cfg, 20, cps, charset_cnt, &probe);
+        if (err != MA_OK) { free(cps); return err; }
+        double cw_ratio = (double)probe.cell_w / 20.0;
+        ma_font_atlas_free(&probe);
+        double target_cw = (double)out_w / (double)cfg->cols;
+        px_size = (int)round(target_cw / cw_ratio);
+        if (px_size < 5) px_size = 5;
+        if (px_size > 96) px_size = 96;
+    }
+
+    err = ma_font_build_atlas(cfg, px_size, cps, charset_cnt, &atlas);
+    free(cps);
+    if (err != MA_OK) return err;
+
+    int cols = out_w / atlas.cell_w;
+    int rows = out_h / atlas.cell_h;
+    if (cols < 4 || rows < 4) {
+        ma_font_atlas_free(&atlas);
+        return MA_ERR_ARG;
+    }
+    int grid_w = cols * atlas.cell_w;
+    int grid_h = rows * atlas.cell_h;
+    int pad_x = (out_w - grid_w) / 2;
+    int pad_y = (out_h - grid_h) / 2;
+
+    double t0 = now_ms();
+    MaImage src = {0};
+    err = ma_image_load(in_path, grid_w, grid_h, &src);
+    double t1 = now_ms();
+    if (err != MA_OK) {
+        ma_font_atlas_free(&atlas);
+        return err;
+    }
+
+    float fx = 0.5f, fy = 0.5f;
+    resolve_focus(cfg, &fx, &fy);
+
+    MaWorkField wf = {0};
+    err = ma_preprocess(&src, cfg, grid_w, grid_h, fx, fy, &wf);
+    double t2 = now_ms();
+    int src_w = src.width, src_h = src.height;
+    ma_image_free(&src);
+    if (err != MA_OK) {
+        ma_font_atlas_free(&atlas);
+        return err;
+    }
+
+    MaGrid grid = {0};
+    err = ma_match_grid(&wf, &atlas, cfg, cols, rows, pad_x, pad_y, out_w, out_h, &grid);
+    double t3 = now_ms();
+    MaRenderMode rmode = wf.resolved_mode;
+    ma_work_field_free(&wf);
+    if (err != MA_OK) {
+        ma_font_atlas_free(&atlas);
+        return err;
+    }
+
+    if (cfg->preview_ansi) {
+        ma_export_ansi(NULL, &grid, true);
+    }
+
+    MaOutputFormat fmt = cfg->out_format;
+    if (fmt == MA_OUT_AUTO) fmt = ma_infer_format(out_path);
+
+    double t4 = t3, t5 = t3;
+    if (fmt == MA_OUT_TXT) {
+        err = ma_export_text(out_path, &grid);
+        t5 = now_ms();
+    } else if (fmt == MA_OUT_ANSI) {
+        err = ma_export_ansi(out_path, &grid, strcmp(out_path, "-") == 0);
+        t5 = now_ms();
+    } else if (fmt == MA_OUT_SVG) {
+        err = ma_export_svg(out_path, &grid, &atlas);
+        t5 = now_ms();
+    } else {
+        MaImage rendered = {0};
+        err = ma_render_image(&grid, &atlas, cfg, &rendered);
+        t4 = now_ms();
+        if (err == MA_OK) {
+            if (fmt == MA_OUT_JPEG) err = ma_image_save_jpeg(out_path, &rendered, cfg->jpeg_quality);
+            else if (fmt == MA_OUT_WEBP) err = ma_image_save_webp(out_path, &rendered);
+            else if (fmt == MA_OUT_PPM) err = ma_image_save_ppm(out_path, &rendered);
+            else err = ma_image_save_png(out_path, &rendered);
+            ma_image_free(&rendered);
+        }
+        t5 = now_ms();
+    }
+
+    if (stats) {
+        stats->src_w = src_w;
+        stats->src_h = src_h;
+        stats->out_w = out_w;
+        stats->out_h = out_h;
+        stats->cols = cols;
+        stats->rows = rows;
+        stats->cell_w = atlas.cell_w;
+        stats->cell_h = atlas.cell_h;
+        stats->resolved_mode = rmode;
+        stats->decode_ms = t1 - t0;
+        stats->prep_ms = t2 - t1;
+        stats->match_ms = t3 - t2;
+        stats->render_ms = t4 - t3;
+        stats->encode_ms = t5 - t4;
+        stats->total_ms = t5 - t_start;
+    }
+
+    ma_grid_free(&grid);
+    ma_font_atlas_free(&atlas);
+    return err;
+}

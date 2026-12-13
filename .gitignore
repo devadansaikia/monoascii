@@ -1,0 +1,12 @@
+build/
+*.o
+*.png
+*.jpg
+*.webp
+*.txt
+*.ansi
+*.svg
+*.ppm
+!tests/fixtures/*
+.pytest_cache/
+__pycache__/

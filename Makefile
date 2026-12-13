@@ -1,0 +1,46 @@
+CC       := gcc
+CFLAGS   := -std=c99 -O3 -Wall -Wextra -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L
+INCLUDES := -Iinclude $(shell pkg-config --cflags freetype2 fontconfig libpng libjpeg libwebp)
+LIBS     := $(shell pkg-config --libs freetype2 fontconfig libpng libjpeg libwebp) -lz -lm -lpthread
+
+SRCS     := src/image_io.c src/font.c src/preprocess.c src/engine.c src/palette.c
+OBJS     := $(patsubst src/%.c,build/%.o,$(SRCS))
+MAIN_OBJ := build/main.o
+BIN      := build/monoascii
+TEST_BIN := build/test_unit
+
+PREFIX   ?= $(HOME)/.local
+
+.PHONY: all clean test asan install uninstall
+
+all: $(BIN)
+
+build/%.o: src/%.c include/monoascii.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(BIN): $(OBJS) $(MAIN_OBJ)
+	$(CC) $(CFLAGS) $(OBJS) $(MAIN_OBJ) -o $@ $(LIBS)
+
+test: $(OBJS) tests/test_unit.c include/monoascii.h
+	@mkdir -p build
+	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(INCLUDES) \
+		$(SRCS) tests/test_unit.c -o $(TEST_BIN) $(LIBS)
+	./$(TEST_BIN)
+
+asan: $(SRCS) tests/test_unit.c include/monoascii.h
+	@mkdir -p build
+	$(CC) -std=c99 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+		-Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(INCLUDES) \
+		$(SRCS) tests/test_unit.c -o build/test_asan $(LIBS)
+	./build/test_asan
+
+install: $(BIN)
+	install -d $(PREFIX)/bin
+	install -m 0755 $(BIN) $(PREFIX)/bin/monoascii
+
+uninstall:
+	rm -f $(PREFIX)/bin/monoascii
+
+clean:
+	rm -rf build
