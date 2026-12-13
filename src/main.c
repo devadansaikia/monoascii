@@ -28,24 +28,27 @@ static void print_usage(const char *prog) {
         "      --invert              Flip ink polarity\n\n"
         "Typography & Grid:\n"
         "  -f, --font <name|path>    Monospace font (default: JetBrains Mono / monospace)\n"
-        "      --font-size <px>      Glyph pixel height (default: 14)\n"
+        "      --font-size <px>      Glyph pixel height (default: 8)\n"
         "      --cols <N>            Target columns (overrides --font-size)\n"
-        "      --line-height <f>     Row tightness multiplier (default: 1.0)\n"
+        "      --line-height <f>     Row tightness multiplier (default: 0.90)\n"
         "  -c, --charset <name>      standard | full | minimal | editorial | blocks\n"
         "      --chars <str>         Custom character set string\n\n"
         "Framing & Image Tuning:\n"
         "      --fit <mode>          cover | contain | stretch (default: cover)\n"
         "      --gravity <pos>       center | top | bottom | left | right\n"
         "      --focus <x,y>         Normalized focal point 0..1,0..1\n"
-        "      --contrast <f>        Contrast multiplier (default: 1.12)\n"
+        "      --contrast <f>        Contrast multiplier (default: 1.10)\n"
         "      --brightness <f>      Brightness offset -0.5..0.5 (default: 0.0)\n"
         "      --gamma <f>           Tone gamma (default: 1.0)\n"
-        "      --clahe <f>           Local contrast blend 0..1 (default: 0.38)\n"
-        "      --sharpness <f>       Pre-quantize unsharp boost 0..1.5 (default: 0.35)\n"
-        "      --dither <f>          Edge-aware error diffusion 0..1 (default: 0.72)\n"
-        "      --shape <f>           Sub-cell structural match weight (default: 0.58)\n"
-        "      --edge <f>            Directional orientation weight (default: 0.62)\n"
-        "      --floor <f>           Min fg intensity floor 0..1 (default: 0.24)\n\n"
+        "      --clahe <f>           Local contrast blend 0..1 (default: 0.22)\n"
+        "      --sharpness <f>       Pre-quantize unsharp boost 0..1.5 (default: 0.40)\n"
+        "      --dither <f>          Edge-aware error diffusion 0..1 (default: 0.25)\n"
+        "      --shape <f>           Sub-cell structural match weight (default: 0.70)\n"
+        "      --edge <f>            Directional orientation weight (default: 1.15)\n"
+        "      --floor <f>           Min fg opacity floor 0..1 (default: 0.04)\n"
+        "      --black-floor <f>     Pure black preservation toe 0..0.4 (default: 0.09)\n"
+        "      --edge-focus <f>      Outline priority over fill 0..1 (default: 0.65)\n"
+        "      --edge-boost <f>      Extra opacity boost on edges 0..1 (default: 0.55)\n\n"
         "Finish Effects & Output:\n"
         "      --vignette <f>        Subtle corner vignette 0..1 (default: 0.0)\n"
         "      --bloom <f>           Phosphor glow 0..1 (default: 0.0)\n"
@@ -371,6 +374,12 @@ int main(int argc, char **argv) {
             NEED_ARG(); if (!parse_float(argv[++i], &cfg.edge_weight)) return 2;
         } else if (strcmp(a, "--floor") == 0) {
             NEED_ARG(); if (!parse_float(argv[++i], &cfg.tone_floor)) return 2;
+        } else if (strcmp(a, "--black-floor") == 0) {
+            NEED_ARG(); if (!parse_float(argv[++i], &cfg.black_floor)) return 2;
+        } else if (strcmp(a, "--edge-focus") == 0) {
+            NEED_ARG(); if (!parse_float(argv[++i], &cfg.edge_focus)) return 2;
+        } else if (strcmp(a, "--edge-boost") == 0) {
+            NEED_ARG(); if (!parse_float(argv[++i], &cfg.edge_boost)) return 2;
         } else if (strcmp(a, "--vignette") == 0) {
             NEED_ARG(); if (!parse_float(argv[++i], &cfg.vignette)) return 2;
         } else if (strcmp(a, "--bloom") == 0) {

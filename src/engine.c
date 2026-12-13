@@ -94,7 +94,7 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
             int px0 = gx * cw;
             CellFeat *f = &feats[(size_t)gy * cols + gx];
 
-            double sum_ink = 0.0, sum_a = 0.0;
+            double sum_ink = 0.0, sum_a = 0.0, sum_g = 0.0;
             double sum_xx = 0.0, sum_xy = 0.0, sum_yy = 0.0;
             float peak_g = 0.0f;
             double z_acc[6] = {0};
@@ -110,6 +110,7 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
                     sum_ink += v;
                     sum_a += a;
+                    sum_g += gm;
                     sum_xx += wf->jxx[idx];
                     sum_xy += wf->jxy[idx];
                     sum_yy += wf->jyy[idx];
@@ -133,8 +134,8 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                 if (sz > smax) smax = sz;
             }
             float sspan = smax - smin;
-            f->shape_gate = clampf((sspan - 0.02f) * 3.0f, 0.0f, 1.0f);
-            if (sspan > 0.015f) {
+            f->shape_gate = clampf((sspan - 0.015f) * 3.2f, 0.0f, 1.0f);
+            if (sspan > 0.012f) {
                 for (int z = 0; z < 6; z++) {
                     f->shape[z] = (f->shape[z] - smin) / sspan;
                 }
@@ -144,12 +145,11 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                 }
             }
 
-            /* Structure tensor orientation & coherence */
+            /* Weber-contrast edge strength + Structure tensor orientation & coherence */
             double trace = sum_xx + sum_yy;
-            /* Noise floor gate ignores faint compression ringing in flat black/white areas */
-            float clean_g = (peak_g > 0.045f) ? (peak_g - 0.045f) : 0.0f;
-            f->edge_str = clampf(clean_g * 2.4f, 0.0f, 1.0f);
-            if (trace > 0.0025) {
+            float mean_g = (float)(sum_g / (double)cell_px);
+            f->edge_str = clampf(0.60f * peak_g + 0.40f * fminf(1.0f, mean_g * 1.6f), 0.0f, 1.0f);
+            if (trace > 0.0012 || f->edge_str > 0.15f) {
                 double diff = sum_xx - sum_yy;
                 double disc = sqrt(diff * diff + 4.0 * sum_xy * sum_xy);
                 double l1 = 0.5 * (trace + disc);
@@ -168,13 +168,14 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
         }
     }
 
-    /* 2. Serpentine Error-Diffused Glyph Matching */
+    /* 2. Edge-First + Opacity-Aware Serpentine Matching */
     MaRenderMode rmode = wf->resolved_mode;
     bool pure_binary = (rmode == MA_MODE_PURE);
     bool tonal_only  = (rmode == MA_MODE_TONAL);
 
     const MaGlyph *glyphs = atlas->glyphs;
     int ng = atlas->count;
+    float ef = clampf(cfg->edge_focus, 0.0f, 1.0f);
 
     for (int gy = 0; gy < rows; gy++) {
         memset(err_next, 0, (size_t)cols * sizeof(float));
@@ -197,51 +198,46 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                 continue;
             }
 
+            float edge_gate = clampf((f->edge_str - 0.10f) * 1.45f, 0.0f, 1.0f);
             float t_cell = clampf(f->t_raw + err_curr[gx], 0.0f, 1.0f);
 
-            /* Dead-black / blank paper cleanliness threshold unless crisp true edge runs through */
-            if (t_cell < 0.015f && f->edge_str < 0.34f) {
+            /* Preserve pure darks/blacks cleanly unless a genuine outline passes through */
+            if (t_cell < 0.025f && edge_gate < 0.22f) {
                 out_cell->glyph_idx = 0;
                 out_cell->codepoint = glyphs[0].codepoint;
                 out_cell->intensity = 0;
                 out_cell->r = cfg->bg[0];
                 out_cell->g = cfg->bg[1];
                 out_cell->b = cfg->bg[2];
-                /* Diffuse only genuine tone above dark floor */
-                float q_err = clampf(fmaxf(0.0f, t_cell - 0.004f) * cfg->dither * (1.0f - 0.7f * f->edge_str),
-                                     -0.25f, 0.25f);
-                if (gx + dir >= 0 && gx + dir < cols) err_curr[gx + dir] += q_err * (7.0f / 16.0f);
-                if (gy + 1 < rows) {
-                    if (gx - dir >= 0 && gx - dir < cols) err_next[gx - dir] += q_err * (3.0f / 16.0f);
-                    err_next[gx] += q_err * (5.0f / 16.0f);
-                    if (gx + dir >= 0 && gx + dir < cols) err_next[gx + dir] += q_err * (1.0f / 16.0f);
-                }
                 continue;
             }
 
-            /* Interleaved Gradient Noise breaks smooth gradient plateaus without touching crisp edges */
+            /* Gentle IGN micro-stippling only in non-edge gradients */
             float ign_raw = fmodf(52.9829189f * fmodf(0.06711056f * (float)gx + 0.00583715f * (float)gy, 1.0f), 1.0f);
-            float smooth_mask = (1.0f - f->edge_str) * (1.0f - f->shape_gate);
-            float t_match = clampf(t_cell + (ign_raw - 0.5f) * 0.055f * cfg->dither * smooth_mask, 0.0f, 1.0f);
+            float smooth_mask = (1.0f - edge_gate) * (1.0f - f->shape_gate);
+            float t_match = clampf(t_cell + (ign_raw - 0.5f) * 0.045f * cfg->dither * smooth_mask, 0.0f, 1.0f);
 
             float fg_t = 1.0f;
             float b_target = t_match;
 
             if (!pure_binary) {
-                float fl = clampf(cfg->tone_floor, 0.05f, 1.0f);
-                fg_t = fl + (1.0f - fl) * powf(t_cell, 0.48f);
-                /* Lift foreground legibility along strong edges */
-                float edge_lift = fl + (1.0f - fl) * clampf(f->edge_str * (0.45f + cfg->edge_boost), 0.0f, 1.0f);
-                if (edge_lift > fg_t) fg_t = edge_lift;
-                fg_t = clampf(fg_t, 0.05f, 1.0f);
-                /* Energy-preserving density compensation */
-                b_target = clampf(t_match / fg_t, 0.0f, 1.0f);
+                /* True character opacity carries smooth tonal depth without noisy '@' walls */
+                float fl = clampf(cfg->tone_floor, 0.0f, 1.0f);
+                float base_op = (t_cell > 0.005f)
+                    ? clampf(fl + (1.0f - fl) * powf(t_cell, 0.72f), 0.0f, 1.0f)
+                    : 0.0f;
+                /* Outlines pop clearly at elevated crisp opacity */
+                float edge_op = clampf(edge_gate * (0.45f + 0.55f * cfg->edge_boost), 0.0f, 1.0f);
+                fg_t = clampf(fmaxf(base_op, edge_op), 0.02f, 1.0f);
+                b_target = clampf(t_match * 0.90f + edge_gate * 0.10f, 0.0f, 1.0f);
             }
 
-            float w_tone = 1.0f;
-            float w_shape = tonal_only ? 0.06f : (cfg->shape_weight * f->shape_gate);
-            float w_orient = tonal_only ? 0.0f : (cfg->edge_weight * f->edge_str * f->coh);
+            /* Edge-first weighting: let structural strokes win on outlines regardless of flat brightness */
+            float w_tone = tonal_only ? 1.0f : lerpf(1.0f, 0.06f, edge_gate * ef);
+            float w_shape = tonal_only ? 0.06f : (cfg->shape_weight * f->shape_gate * (1.0f + 1.5f * edge_gate * ef));
+            float w_orient = tonal_only ? 0.0f : (cfg->edge_weight * edge_gate * f->coh * (1.0f + 1.6f * ef));
             if (rmode == MA_MODE_EDGE) {
+                w_tone *= 0.35f;
                 w_shape *= 1.35f;
                 w_orient *= 1.45f;
             }
@@ -257,6 +253,9 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
             for (int gi = 0; gi < ng; gi++) {
                 const MaGlyph *g = &glyphs[gi];
+                /* Don't pick empty space when a strong outline passes through */
+                if (gi == 0 && edge_gate > 0.22f) continue;
+
                 float dt = b_target - g->density;
                 float cost = w_tone * (dt * dt);
 
@@ -295,8 +294,10 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
             float achieved = pure_binary
                 ? glyphs[best_idx].density
-                : (glyphs[best_idx].density * fg_t);
-            float q_err = clampf(t_cell - achieved, -0.30f, 0.30f) * cfg->dither * (1.0f - 0.70f * f->edge_str);
+                : clampf(fg_t * (0.45f + 0.55f * glyphs[best_idx].density), 0.0f, 1.0f);
+            float q_err = (f->t_raw > 0.02f)
+                ? clampf(t_cell - achieved, -0.25f, 0.25f) * cfg->dither * (1.0f - 0.80f * edge_gate)
+                : 0.0f;
 
             if (gx + dir >= 0 && gx + dir < cols) err_curr[gx + dir] += q_err * (7.0f / 16.0f);
             if (gy + 1 < rows) {

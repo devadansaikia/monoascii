@@ -93,13 +93,15 @@ typedef struct {
     float contrast;             /* Default 1.12 */
     float brightness;           /* Default 0.0 (-0.5..0.5) */
     float gamma;                /* Default 1.0 */
-    float clahe;                /* Local contrast blend 0..1 (default 0.38) */
-    float sharpness;            /* Pre-quantize unsharp boost 0..1.5 (default 0.35) */
-    float dither;               /* Error diffusion strength 0..1 (default 0.72) */
-    float shape_weight;         /* Sub-cell shape cost weight (default 0.58) */
-    float edge_weight;          /* Orientation alignment cost weight (default 0.62) */
-    float tone_floor;           /* Min fg intensity 0..1 in tonal/hybrid (default 0.24) */
-    float edge_boost;           /* Extra luminance lift on strong edges (default 0.28) */
+    float clahe;                /* Local contrast blend 0..1 (default 0.22) */
+    float sharpness;            /* Pre-quantize unsharp boost 0..1.5 (default 0.40) */
+    float dither;               /* Error diffusion strength 0..1 (default 0.25) */
+    float shape_weight;         /* Sub-cell shape cost weight (default 0.70) */
+    float edge_weight;          /* Directional orientation cost weight (default 1.15) */
+    float tone_floor;           /* Min fg opacity 0..1 in tonal/hybrid (default 0.04) */
+    float edge_boost;           /* Extra opacity lift on strong edges (default 0.55) */
+    float black_floor;          /* Pure black preservation toe 0..0.4 (default 0.09) */
+    float edge_focus;           /* Outline priority over tonal fill 0..1 (default 0.65) */
 
     float vignette;             /* Optional edge vignette 0..1 (default 0.0) */
     float bloom;                /* Optional phosphor glow 0..1 (default 0.0) */

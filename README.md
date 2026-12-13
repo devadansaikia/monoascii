@@ -10,6 +10,7 @@ A very lightweight local C99 engine that turns any wallpaper into high-quality m
   - Tile-based CLAHE local contrast with noise-floor gating and pre-quantize unsharp detail boost.
   - Full-resolution Scharr structure-tensor edge orientation (`|`, `-`, `/`, `\`) combined with 6-zone Gaussian sub-cell shape calibration directly on rasterized FreeType glyphs.
   - Edge-aware serpentine Floyd-Steinberg dithering + Interleaved Gradient Noise micro-stippling + smooth-region isotropy preference (eliminates banding and letter-soup artifacts in smooth skies and gradients).
+  - True character opacity shading (`--floor`) paired with pure-black shadow preservation (`--black-floor`) and Weber-contrast + DoG outline priority (`--edge-focus`, `--edge-boost`).
   - Automatic light-paper ink detection (`--mode auto`) so manga/ink sketches render cleanly on dark or light backgrounds without white-block blowout.
 - **Multiple exports**: `.png` (default), `.jpg`, `.webp`, `.svg`, `.txt`, `.ansi`, `.ppm`, plus `--preview` in terminal and `--batch` directory conversion.
 - **Auto screen resolution**: Reads primary connected display from `/sys/class/drm` (or specify `--size WxH`).
@@ -30,7 +31,7 @@ monoascii input.jpg wallpaper.png
 # Pure 2-color binary ink wallpaper
 monoascii input.jpg wallpaper.png --preset crisp
 
-# Fine 10px lattice for dense photography
+# Fine 7px lattice (~480x120 cells) for dense photography
 monoascii input.jpg wallpaper.png --preset fine
 
 # Directional etched line-art for anime, manga, sketches

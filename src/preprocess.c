@@ -391,7 +391,12 @@ static void apply_clahe(const float *lum, const float *alpha, int w, int h,
             float g11 = tile_gain[ty1 * TX + tx1];
             float local_gain = lerpf(lerpf(g00, g10, wx), lerpf(g01, g11, wx), wy);
 
-            out[idx] = clampf(lerpf(v, eq, strength * local_gain), 0.0f, 1.0f);
+            /* Protect dark shadows from getting lifted into gray background noise */
+            float dark_gate = clampf((v - 0.06f) / 0.18f, 0.0f, 1.0f);
+            float max_eq = v * 1.45f + 0.05f;
+            if (eq > max_eq) eq = max_eq;
+
+            out[idx] = clampf(lerpf(v, eq, strength * local_gain * dark_gate), 0.0f, 1.0f);
         }
     }
 }
@@ -518,19 +523,20 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
         }
     }
 
-    /* Gentle percentile normalization (don't blow up flat dark or light-paper images) */
+    /* Gentle percentile normalization: anchor blacks down cleanly without lifting dark scenes into gray */
     float span = p_hi - p_lo;
-    float stretch_blend = (rmode == MA_MODE_INK) ? 0.25f : 0.50f;
+    float stretch_blend = (rmode == MA_MODE_INK) ? 0.22f : 0.45f;
     for (size_t i = 0; i < n; i++) {
         float v = lum[i];
-        if (span > 0.08f) {
-            float s = clampf((v - p_lo) / span, 0.0f, 1.0f);
+        if (span > 0.10f) {
+            float hi_ref = (p_hi > 0.35f) ? p_hi : 1.0f;
+            float s = clampf((v - p_lo) / fmaxf(0.10f, hi_ref - p_lo), 0.0f, 1.0f);
             v = lerpf(v, s, stretch_blend);
         }
         work_a[i] = v;
     }
 
-    /* Local contrast via CLAHE (skip aggressive CLAHE on pure white-paper ink so paper stays pure) */
+    /* Local contrast via dark-gated CLAHE */
     float clahe_amt = (rmode == MA_MODE_INK) ? cfg->clahe * 0.25f : cfg->clahe;
     apply_clahe(work_a, alpha, grid_w, grid_h, clahe_amt, work_b);
 
@@ -544,7 +550,10 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
         work_a[i] = v;
     }
 
-    /* Compute Scharr gradients and Structure Tensor BEFORE unsharp mask */
+    /* Compute local blurred reference for Weber contrast & unsharp mask */
+    blur5(work_a, work_b, work_c, grid_w, grid_h);
+
+    /* Compute Scharr gradients, Structure Tensor, and Weber-contrast edge map */
     for (int y = 0; y < grid_h; y++) {
         int ym = (y > 0) ? y - 1 : 0;
         int yp = (y + 1 < grid_h) ? y + 1 : grid_h - 1;
@@ -566,9 +575,15 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
             float gm = hypotf(gx, gy);
 
             size_t idx = (size_t)y * grid_w + x;
-            /* Gate edge tensor by alpha so transparent cutouts don't only glow at border unless desired */
             float a = alpha[idx];
-            grad_mag[idx] = gm * a;
+            float local_b = work_b[idx];
+            float weber = gm / (local_b + 0.18f);
+            float e_raw = fmaxf(gm * 2.5f, weber * 0.90f);
+            float edge_norm = (local_b < 0.03f && gm < 0.025f)
+                ? 0.0f
+                : clampf((e_raw - 0.085f) / 0.85f, 0.0f, 1.0f);
+
+            grad_mag[idx] = edge_norm * a;
             jxx[idx] = gx * gx * a;
             jxy[idx] = gx * gy * a;
             jyy[idx] = gy * gy * a;
@@ -576,7 +591,6 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
     }
 
     /* Unsharp mask for crisp details prior to cell matching */
-    blur5(work_a, work_b, work_c, grid_w, grid_h);
     for (size_t i = 0; i < n; i++) {
         work_c[i] = clampf(work_a[i] + cfg->sharpness * (work_a[i] - work_b[i]), 0.0f, 1.0f);
     }
@@ -609,35 +623,48 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
             float raw_ink = dark_paper
                 ? clampf((work_c[i] - ref_paper) / fmaxf(0.20f, 1.0f - ref_paper), 0.0f, 1.0f)
                 : clampf((ref_paper - work_c[i]) / fmaxf(0.20f, ref_paper), 0.0f, 1.0f);
-            /* Subtle edge contour boost preserves thin 1px facial/line features */
-            float e = clampf(grad_mag[i] * 2.2f, 0.0f, 1.0f);
-            float v = clampf(fmaxf(raw_ink, e * 0.75f), 0.0f, 1.0f);
+            if (raw_ink < 0.04f) raw_ink = 0.0f;
+            float e = grad_mag[i];
+            float v = clampf(fmaxf(raw_ink, e * 0.85f), 0.0f, 1.0f);
             if (cfg->invert) v = 1.0f - v;
             ink[i] = v * alpha[i];
         }
     } else if (rmode == MA_MODE_EDGE) {
-        /* Multi-scale DoG + Scharr etching */
-        /* work_b already holds 1x blurred L; compute wider blur into work_a */
+        /* Multi-scale DoG + Weber Scharr etching */
         float *tmp2 = calloc(n, sizeof(float));
         if (tmp2) {
             blur5(work_b, work_a, tmp2, grid_w, grid_h);
             blur5(work_a, tmp2, work_c, grid_w, grid_h);
             for (size_t i = 0; i < n; i++) {
-                float dog = fabsf(work_b[i] - tmp2[i]) * 4.5f;
-                float edge = clampf(grad_mag[i] * 2.8f, 0.0f, 1.0f);
+                float dog = clampf((fabsf(work_b[i] - tmp2[i]) - 0.015f) * 5.0f, 0.0f, 1.0f);
+                float edge = grad_mag[i];
                 float base = light_theme ? (1.0f - work_a[i]) : work_a[i];
-                float v = clampf(fmaxf(edge, dog) * 0.88f + base * 0.22f, 0.0f, 1.0f);
+                if (base < cfg->black_floor) base = 0.0f;
+                float v = clampf(fmaxf(edge, dog) * 0.90f + base * 0.16f, 0.0f, 1.0f);
                 if (cfg->invert) v = 1.0f - v;
                 ink[i] = v * alpha[i];
             }
             free(tmp2);
         }
     } else {
-        /* HYBRID / PURE / TONAL */
+        /* HYBRID / PURE / TONAL with clean pure-black preservation toe */
+        float bf = clampf(cfg->black_floor, 0.0f, 0.45f);
+        float lo = bf * 0.65f;
+        float hi = bf * 1.65f;
         for (size_t i = 0; i < n; i++) {
             float v = light_theme ? (1.0f - work_c[i]) : work_c[i];
             if (cfg->invert) v = 1.0f - v;
-            ink[i] = clampf(v, 0.0f, 1.0f) * alpha[i];
+            v = clampf(v, 0.0f, 1.0f);
+            if (bf > 0.001f) {
+                if (v <= lo) {
+                    v = 0.0f;
+                } else if (v < hi) {
+                    float t = (v - lo) / (hi - lo);
+                    float sm = t * t * (3.0f - 2.0f * t);
+                    v = hi * sm;
+                }
+            }
+            ink[i] = v * alpha[i];
         }
     }
 
