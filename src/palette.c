@@ -38,7 +38,7 @@ void ma_config_default(MaConfig *cfg) {
     cfg->width = 0;         /* auto-detect */
     cfg->height = 0;
     cfg->font_name = NULL;  /* auto monospace */
-    cfg->font_size = 8;
+    cfg->font_size = 10;
     cfg->cols = 0;
     cfg->line_height = 0.90f;
 
@@ -61,12 +61,12 @@ void ma_config_default(MaConfig *cfg) {
     cfg->clahe = 0.22f;
     cfg->sharpness = 0.40f;
     cfg->dither = 0.25f;
-    cfg->shape_weight = 0.70f;
+    cfg->shape_weight = 1.10f;
     cfg->edge_weight = 1.15f;
     cfg->tone_floor = 0.04f;
     cfg->edge_boost = 0.55f;
     cfg->black_floor = 0.09f;
-    cfg->edge_focus = 0.65f;
+    cfg->edge_focus = 0.68f;
 
     cfg->vignette = 0.0f;
     cfg->bloom = 0.0f;
@@ -100,30 +100,30 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
     if (strcasecmp(preset_name, "wallpaper") == 0) {
         cfg->mode = MA_MODE_AUTO;
         cfg->charset = MA_CHARSET_STANDARD;
-        cfg->font_size = 8;
+        cfg->font_size = 10;
         cfg->line_height = 0.90f;
         cfg->contrast = 1.10f;
         cfg->clahe = 0.22f;
-        cfg->sharpness = 0.40f;
+        cfg->sharpness = 0.42f;
         cfg->dither = 0.25f;
-        cfg->shape_weight = 0.70f;
+        cfg->shape_weight = 1.10f;
         cfg->edge_weight = 1.15f;
         cfg->tone_floor = 0.04f;
         cfg->edge_boost = 0.55f;
         cfg->black_floor = 0.09f;
-        cfg->edge_focus = 0.65f;
+        cfg->edge_focus = 0.68f;
         return true;
     }
     if (strcasecmp(preset_name, "crisp") == 0) {
         cfg->mode = MA_MODE_PURE;
         cfg->charset = MA_CHARSET_STANDARD;
-        cfg->font_size = 9;
+        cfg->font_size = 10;
         cfg->line_height = 0.90f;
         cfg->contrast = 1.15f;
         cfg->clahe = 0.16f;
         cfg->sharpness = 0.48f;
         cfg->dither = 0.72f;
-        cfg->shape_weight = 0.85f;
+        cfg->shape_weight = 1.15f;
         cfg->edge_weight = 1.25f;
         cfg->tone_floor = 1.0f;
         cfg->black_floor = 0.11f;
@@ -133,18 +133,18 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
     if (strcasecmp(preset_name, "fine") == 0) {
         cfg->mode = MA_MODE_AUTO;
         cfg->charset = MA_CHARSET_STANDARD;
-        cfg->font_size = 7;
+        cfg->font_size = 8;
         cfg->line_height = 0.88f;
         cfg->contrast = 1.12f;
         cfg->clahe = 0.24f;
         cfg->sharpness = 0.45f;
         cfg->dither = 0.22f;
-        cfg->shape_weight = 0.75f;
+        cfg->shape_weight = 1.15f;
         cfg->edge_weight = 1.25f;
         cfg->tone_floor = 0.04f;
         cfg->edge_boost = 0.60f;
         cfg->black_floor = 0.09f;
-        cfg->edge_focus = 0.72f;
+        cfg->edge_focus = 0.74f;
         return true;
     }
     if (strcasecmp(preset_name, "bold") == 0) {
@@ -222,9 +222,9 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
 
 const char *ma_preset_help(void) {
     return
-        "  wallpaper  Balanced 8px tonal+opacity ASCII with edge focus (default)\n"
-        "  crisp      Pure 2-color 9px binary ink with strong shape/edge fidelity\n"
-        "  fine       High-resolution 7px lattice for dense photography & crosshatch\n"
+        "  wallpaper  Balanced 10px shape+opacity ASCII with 94-glyph detail (default)\n"
+        "  crisp      Pure 2-color 10px binary ink with strong shape/edge fidelity\n"
+        "  fine       High-resolution 8px lattice for dense photography & crosshatch\n"
         "  bold       Graphic 12px poster typography with minimal charset\n"
         "  etching    Directional 8px edge line-art for manga, sketches, architecture\n"
         "  crt        Monochrome P31 phosphor green (9px) with bloom & vignette\n"
@@ -256,15 +256,16 @@ static size_t decode_utf8(const char *s, uint32_t *cp) {
 }
 
 uint32_t *ma_build_charset(MaCharsetPreset preset, const char *custom, int *out_count) {
-    /* Curated pure ASCII sets: space is always forced at slot 0.
-     * STANDARD avoids distracting asymmetric letters (j,z,q,p,b,d,g,y) & '$' in gradients,
-     * focusing on clean typographic symbols, directional strokes, and balanced dense glyphs. */
+    /* STANDARD now includes the full rich 94-char printable ASCII palette
+     * (curves c/r/u/n/m/w, loops b/d/p/q, corners L/7/J/V/Y/A, diagonals, punctuation, fills).
+     * Flat featureless gradients gently prefer calm shading marks, while shapes & outlines
+     * draw from the entire 94-character typographic vocabulary. */
     static const char *SET_STANDARD =
-        " .'`^\",:;!~-_=+|/\\()[]{}<>*+oOxX#%&8MW@";
+        " .'`^\",:;!~-_=+|/\\()[]{}<>?abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789*#%&@";
     static const char *SET_MINIMAL =
         " .,'`^\":;-~=+*!|/\\()[]{}<>_#%@";
     static const char *SET_EDITORIAL =
-        " .'`^\",:;Il!~-_=+|/\\()[]{}<>?*^v\"i1rxnuvcsoO0mwqpdbkha#MW&8%B@";
+        " .'`^\",:;!~-_=+|/\\()[]{}<>?bpdqLJ7YVArcunmwZSKCG1tfjvxzoO0#MW&8%@";
     static const char *SET_BLOCKS =
         " .'`^\",:;~+_-|/\\()[]{}<>*#MW&8%B@ \xE2\x96\x91\xE2\x96\x92\xE2\x96\x93\xE2\x96\x88\xE2\x96\x80\xE2\x96\x84\xE2\x96\x8C\xE2\x96\x90";
 

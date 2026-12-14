@@ -75,24 +75,29 @@ static bool resolve_font(const char *requested, char *out_path, size_t path_cap,
     return false;
 }
 
-/* Precompute 6 Gaussian sub-cell zone kernels (2 cols x 3 rows) */
+/* Precompute 12 staggered Gaussian sub-cell zone kernels (3 cols x 4 rows) */
 static float *build_zone_weights(int cw, int ch) {
     size_t cell_px = (size_t)cw * (size_t)ch;
-    float *zw = calloc(6 * cell_px, sizeof(float));
+    float *zw = calloc(12 * cell_px, sizeof(float));
     if (!zw) return NULL;
 
-    const float cx[2] = { 0.27f * cw, 0.73f * cw };
-    const float cy[3] = { 0.18f * ch, 0.50f * ch, 0.82f * ch };
-    const float sx = fmaxf(0.8f, 0.28f * cw);
-    const float sy = fmaxf(0.8f, 0.21f * ch);
+    const float cx[3] = { 0.19f * cw, 0.50f * cw, 0.81f * cw };
+    const float cy_base[4] = { 0.14f * ch, 0.38f * ch, 0.62f * ch, 0.86f * ch };
+    const float sx = fmaxf(0.75f, 0.21f * cw);
+    const float sy = fmaxf(0.75f, 0.16f * ch);
 
-    for (int z = 0; z < 6; z++) {
-        int zx = z % 2;
-        int zy = z / 2;
+    for (int z = 0; z < 12; z++) {
+        int zx = z % 3;
+        int zy = z / 3;
+        float stagger = (zx == 1) ? (0.025f * ch) : (-0.012f * ch);
+        float cy = cy_base[zy] + stagger;
+        if (cy < 0.08f * ch) cy = 0.08f * ch;
+        if (cy > 0.92f * ch) cy = 0.92f * ch;
+
         float sum = 0.0f;
         float *k = zw + (size_t)z * cell_px;
         for (int y = 0; y < ch; y++) {
-            float dy = ((float)y + 0.5f - cy[zy]) / sy;
+            float dy = ((float)y + 0.5f - cy) / sy;
             for (int x = 0; x < cw; x++) {
                 float dx = ((float)x + 0.5f - cx[zx]) / sx;
                 float w = expf(-0.5f * (dx * dx + dy * dy));
@@ -107,21 +112,38 @@ static float *build_zone_weights(int cw, int ch) {
     return zw;
 }
 
-static void compute_glyph_orientation(const uint8_t *bmp, int cw, int ch,
-                                      float *out_ux, float *out_uy, float *out_coh) {
+static bool is_calm_shading_cp(uint32_t cp) {
+    if (cp >= 128) return false;
+    static const char *CALM = " .'`^\",:;~-=+*oOxX#%@8";
+    return strchr(CALM, (int)cp) != NULL;
+}
+
+static void compute_glyph_orientation_and_hog(const uint8_t *bmp, int cw, int ch,
+                                              float *out_ux, float *out_uy, float *out_coh,
+                                              float out_hog16[16]) {
+    memset(out_hog16, 0, 16 * sizeof(float));
     if (cw < 3 || ch < 3) {
         *out_ux = 1.0f;
         *out_uy = 0.0f;
         *out_coh = 0.0f;
         return;
     }
+
+    const float PI = 3.14159265358979323846f;
     double gxx = 0.0, gxy = 0.0, gyy = 0.0;
+    float hog[16] = {0};
+
     for (int y = 0; y < ch; y++) {
         int ym = (y > 0) ? y - 1 : 0;
         int yp = (y + 1 < ch) ? y + 1 : ch - 1;
+        float qy_f = ((float)y + 0.5f) / (float)ch;
+        int qy = (qy_f >= 0.5f) ? 1 : 0;
+
         for (int x = 0; x < cw; x++) {
             int xm = (x > 0) ? x - 1 : 0;
             int xp = (x + 1 < cw) ? x + 1 : cw - 1;
+            float qx_f = ((float)x + 0.5f) / (float)cw;
+            int qx = (qx_f >= 0.5f) ? 1 : 0;
 
             #define PX(yy, xx) ((float)bmp[(yy) * cw + (xx)] / 255.0f)
             float tl = PX(ym, xm), tc = PX(ym, x), tr = PX(ym, xp);
@@ -134,7 +156,29 @@ static void compute_glyph_orientation(const uint8_t *bmp, int cw, int ch,
             gxx += gx * gx;
             gxy += gx * gy;
             gyy += gy * gy;
+
+            float mag = hypotf(gx, gy);
+            if (mag > 1e-4f) {
+                /* Stroke tangent perpendicular to gradient */
+                float ang = atan2f(gx, -gy);
+                if (ang < 0.0f) ang += PI;
+                if (ang >= PI) ang -= PI;
+                float bin_f = (ang / PI) * 4.0f;
+                int b0 = (int)floorf(bin_f) & 3;
+                int b1 = (b0 + 1) & 3;
+                float frac = bin_f - floorf(bin_f);
+                int qbase = (qy * 2 + qx) * 4;
+                hog[qbase + b0] += mag * (1.0f - frac);
+                hog[qbase + b1] += mag * frac;
+            }
         }
+    }
+
+    float norm2 = 0.0f;
+    for (int i = 0; i < 16; i++) norm2 += hog[i] * hog[i];
+    if (norm2 > 1e-6f) {
+        float inv = 1.0f / sqrtf(norm2);
+        for (int i = 0; i < 16; i++) out_hog16[i] = hog[i] * inv;
     }
 
     double trace = gxx + gyy;
@@ -238,10 +282,12 @@ MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
 
     size_t cell_px = (size_t)cell_w * (size_t)cell_h;
     float max_raw = 0.0f;
+    float max_zp = 0.0f;
 
     for (int i = 0; i < num_codepoints; i++) {
         uint32_t cp = codepoints[i];
         glyphs[i].codepoint = cp;
+        glyphs[i].shading_safe = is_calm_shading_cp(cp);
         glyphs[i].bitmap = calloc(cell_px, 1);
         if (!glyphs[i].bitmap) {
             ma_font_atlas_free(out);
@@ -300,46 +346,46 @@ MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
         glyphs[i].raw_density = raw_d;
         if (raw_d > max_raw) max_raw = raw_d;
 
-        /* Compute 6-zone shape vector & orientation */
-        for (int z = 0; z < 6; z++) {
+        /* Compute 12-zone staggered shape vector & 16-bin HOG descriptor */
+        for (int z = 0; z < 12; z++) {
             const float *k = zw + (size_t)z * cell_px;
             double acc = 0.0;
             for (size_t p = 0; p < cell_px; p++) {
                 acc += ((double)glyphs[i].bitmap[p] / 255.0) * (double)k[p];
             }
-            glyphs[i].shape[z] = (float)acc;
+            float val = (float)acc;
+            glyphs[i].shape12[z] = val;
+            if (val > max_zp) max_zp = val;
         }
 
-        compute_glyph_orientation(glyphs[i].bitmap, cell_w, cell_h,
-                                  &glyphs[i].ux, &glyphs[i].uy, &glyphs[i].coherence);
+        compute_glyph_orientation_and_hog(glyphs[i].bitmap, cell_w, cell_h,
+                                          &glyphs[i].ux, &glyphs[i].uy, &glyphs[i].coherence,
+                                          glyphs[i].hog16);
     }
 
     if (max_raw < 1e-4f) max_raw = 1.0f;
+    if (max_zp < 1e-4f) max_zp = 1.0f;
     out->max_raw_density = max_raw;
+    out->max_zone_peak = max_zp;
 
-    /* Normalize global perceptual density & contrast-normalized shape profile */
+    /* Globally normalize density and 12-zone shape vectors (preserving true ink scale!) */
     for (int i = 0; i < num_codepoints; i++) {
         float norm_d = glyphs[i].raw_density / max_raw;
         if (norm_d > 1.0f) norm_d = 1.0f;
-        /* Gentle perceptual exponent spreads mid-weight ASCII ramps cleanly */
         glyphs[i].density = powf(norm_d, 0.88f);
 
-        /* Normalize shape[6] to [0..1] by glyph's own peak so directional structure compares cleanly */
-        float smin = glyphs[i].shape[0], smax = glyphs[i].shape[0];
-        for (int z = 1; z < 6; z++) {
-            if (glyphs[i].shape[z] < smin) smin = glyphs[i].shape[z];
-            if (glyphs[i].shape[z] > smax) smax = glyphs[i].shape[z];
+        for (int z = 0; z < 12; z++) {
+            float v = glyphs[i].shape12[z] / max_zp;
+            glyphs[i].shape12[z] = (v > 1.0f) ? 1.0f : v;
         }
-        float sspan = smax - smin;
-        if (sspan > 0.015f) {
-            for (int z = 0; z < 6; z++) {
-                glyphs[i].shape[z] = (glyphs[i].shape[z] - smin) / sspan;
-            }
-        } else {
-            /* Uniform/isotropic glyph -> flat 0.5 profile */
-            for (int z = 0; z < 6; z++) {
-                glyphs[i].shape[z] = 0.5f;
-            }
+
+        /* Populate 2x3 summary into legacy shape[6] */
+        for (int zy = 0; zy < 3; zy++) {
+            int r0 = zy, r1 = zy + 1;
+            glyphs[i].shape[zy * 2 + 0] = 0.25f * (glyphs[i].shape12[r0 * 3 + 0] + glyphs[i].shape12[r0 * 3 + 1] +
+                                                   glyphs[i].shape12[r1 * 3 + 0] + glyphs[i].shape12[r1 * 3 + 1]);
+            glyphs[i].shape[zy * 2 + 1] = 0.25f * (glyphs[i].shape12[r0 * 3 + 1] + glyphs[i].shape12[r0 * 3 + 2] +
+                                                   glyphs[i].shape12[r1 * 3 + 1] + glyphs[i].shape12[r1 * 3 + 2]);
         }
     }
 

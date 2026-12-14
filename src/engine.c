@@ -50,13 +50,32 @@ static size_t encode_utf8(uint32_t cp, char out[5]) {
 typedef struct {
     float t_raw;
     float alpha;
-    float shape[6];
+    float shape12[12];
+    float shape_enh[12];
+    float hog16[16];
+    float hog_gate;
     float shape_gate;
     float edge_str;
     float coh;
     float ux;
     float uy;
 } CellFeat;
+
+static float sample_ext_patch(const float *ink, int gw, int gh, int cx, int cy) {
+    double sum = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        int y = cy + dy;
+        if (y < 0) y = 0;
+        if (y >= gh) y = gh - 1;
+        for (int dx = -1; dx <= 1; dx++) {
+            int x = cx + dx;
+            if (x < 0) x = 0;
+            if (x >= gw) x = gw - 1;
+            sum += ink[(size_t)y * (size_t)gw + (size_t)x];
+        }
+    }
+    return (float)(sum / 9.0);
+}
 
 MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                       const MaConfig *cfg, int cols, int rows,
@@ -86,8 +105,10 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
     size_t cell_px = (size_t)cw * (size_t)ch;
     const float *zw = atlas->zone_weights;
+    const float PI = 3.14159265358979323846f;
+    float ef = clampf(cfg->edge_focus, 0.0f, 1.0f);
 
-    /* 1. Extract per-cell tone, shape[6], and structure-tensor orientation */
+    /* 1. Extract per-cell 12-zone shape vectors, Harri external directional contrast, and 16-bin HOG */
     for (int gy = 0; gy < rows; gy++) {
         int py0 = gy * ch;
         for (int gx = 0; gx < cols; gx++) {
@@ -97,12 +118,19 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
             double sum_ink = 0.0, sum_a = 0.0, sum_g = 0.0;
             double sum_xx = 0.0, sum_xy = 0.0, sum_yy = 0.0;
             float peak_g = 0.0f;
-            double z_acc[6] = {0};
+            double z_acc[12] = {0};
+            float hog[16] = {0};
 
             for (int cy = 0; cy < ch; cy++) {
-                size_t row_off = (size_t)(py0 + cy) * (size_t)gw + (size_t)px0;
+                int y = py0 + cy;
+                int ym = (y > 0) ? y - 1 : 0;
+                int yp = (y + 1 < gh) ? y + 1 : gh - 1;
+                size_t row_off = (size_t)y * (size_t)gw + (size_t)px0;
                 size_t z_row = (size_t)cy * (size_t)cw;
+                int qy = (((float)cy + 0.5f) / (float)ch >= 0.5f) ? 1 : 0;
+
                 for (int cx = 0; cx < cw; cx++) {
+                    int x = px0 + cx;
                     size_t idx = row_off + (size_t)cx;
                     float v = wf->ink[idx];
                     float a = wf->alpha[idx];
@@ -117,8 +145,31 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                     if (gm > peak_g) peak_g = gm;
 
                     size_t zp = z_row + (size_t)cx;
-                    for (int z = 0; z < 6; z++) {
+                    for (int z = 0; z < 12; z++) {
                         z_acc[z] += (double)v * (double)zw[(size_t)z * cell_px + zp];
+                    }
+
+                    /* Local 2x2 x 4-orientation HOG on ink map for sub-cell curves & corners */
+                    int xm = (x > 0) ? x - 1 : 0;
+                    int xp = (x + 1 < gw) ? x + 1 : gw - 1;
+                    float tl = wf->ink[(size_t)ym * gw + xm], tc = wf->ink[(size_t)ym * gw + x], tr = wf->ink[(size_t)ym * gw + xp];
+                    float ml = wf->ink[(size_t)y  * gw + xm],                                       mr = wf->ink[(size_t)y  * gw + xp];
+                    float bl = wf->ink[(size_t)yp * gw + xm], bc = wf->ink[(size_t)yp * gw + x], br = wf->ink[(size_t)yp * gw + xp];
+                    float gx_i = (3.0f * (tr - tl) + 10.0f * (mr - ml) + 3.0f * (br - bl)) * (1.0f / 16.0f);
+                    float gy_i = (3.0f * (bl - tl) + 10.0f * (bc - tc) + 3.0f * (br - tr)) * (1.0f / 16.0f);
+                    float mag_i = hypotf(gx_i, gy_i);
+                    if (mag_i > 1e-4f) {
+                        int qx = (((float)cx + 0.5f) / (float)cw >= 0.5f) ? 1 : 0;
+                        float ang = atan2f(gx_i, -gy_i);
+                        if (ang < 0.0f) ang += PI;
+                        if (ang >= PI) ang -= PI;
+                        float bin_f = (ang / PI) * 4.0f;
+                        int b0 = (int)floorf(bin_f) & 3;
+                        int b1 = (b0 + 1) & 3;
+                        float frac = bin_f - floorf(bin_f);
+                        int qbase = (qy * 2 + qx) * 4;
+                        hog[qbase + b0] += mag_i * (1.0f - frac);
+                        hog[qbase + b1] += mag_i * frac;
                     }
                 }
             }
@@ -126,24 +177,24 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
             f->t_raw = clampf((float)(sum_ink / (double)cell_px), 0.0f, 1.0f);
             f->alpha = clampf((float)(sum_a / (double)cell_px), 0.0f, 1.0f);
 
+            float hog_norm2 = 0.0f;
+            for (int i = 0; i < 16; i++) hog_norm2 += hog[i] * hog[i];
+            float hog_energy = sqrtf(hog_norm2) / fmaxf(1.0f, (float)cell_px * 0.15f);
+            f->hog_gate = clampf((hog_energy - 0.04f) * 2.2f, 0.0f, 1.0f);
+            if (hog_norm2 > 1e-6f) {
+                float inv_h = 1.0f / sqrtf(hog_norm2);
+                for (int i = 0; i < 16; i++) f->hog16[i] = hog[i] * inv_h;
+            }
+
             float smin = (float)z_acc[0], smax = (float)z_acc[0];
-            for (int z = 0; z < 6; z++) {
-                float sz = (float)z_acc[z];
-                f->shape[z] = sz;
+            for (int z = 0; z < 12; z++) {
+                float sz = clampf((float)z_acc[z], 0.0f, 1.0f);
+                f->shape12[z] = sz;
                 if (sz < smin) smin = sz;
                 if (sz > smax) smax = sz;
             }
             float sspan = smax - smin;
-            f->shape_gate = clampf((sspan - 0.015f) * 3.2f, 0.0f, 1.0f);
-            if (sspan > 0.012f) {
-                for (int z = 0; z < 6; z++) {
-                    f->shape[z] = (f->shape[z] - smin) / sspan;
-                }
-            } else {
-                for (int z = 0; z < 6; z++) {
-                    f->shape[z] = 0.5f;
-                }
-            }
+            f->shape_gate = clampf((sspan - 0.012f) * 3.5f, 0.0f, 1.0f);
 
             /* Weber-contrast edge strength + Structure tensor orientation & coherence */
             double trace = sum_xx + sum_yy;
@@ -165,17 +216,54 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
             } else {
                 f->ux = 1.0f; f->uy = 0.0f; f->coh = 0.0f;
             }
+
+            /* Alex Harri Global + External Directional Contrast Enhancement */
+            float edge_g = clampf((f->edge_str - 0.08f) * 1.45f, 0.0f, 1.0f);
+            float mx = fmaxf(1.0f, cw * 0.35f), my = fmaxf(1.0f, ch * 0.25f);
+            int cx_m = px0 + cw / 2, cy_m = py0 + ch / 2;
+            float ext_N  = sample_ext_patch(wf->ink, gw, gh, cx_m, py0 - (int)my);
+            float ext_S  = sample_ext_patch(wf->ink, gw, gh, cx_m, py0 + ch - 1 + (int)my);
+            float ext_W  = sample_ext_patch(wf->ink, gw, gh, px0 - (int)mx, cy_m);
+            float ext_E  = sample_ext_patch(wf->ink, gw, gh, px0 + cw - 1 + (int)mx, cy_m);
+            float ext_NW = sample_ext_patch(wf->ink, gw, gh, px0 - (int)mx, py0 - (int)my);
+            float ext_NE = sample_ext_patch(wf->ink, gw, gh, px0 + cw - 1 + (int)mx, py0 - (int)my);
+            float ext_SW = sample_ext_patch(wf->ink, gw, gh, px0 - (int)mx, py0 + ch - 1 + (int)my);
+            float ext_SE = sample_ext_patch(wf->ink, gw, gh, px0 + cw - 1 + (int)mx, py0 + ch - 1 + (int)my);
+
+            float g_exp = 1.0f + 1.3f * fmaxf(f->shape_gate, edge_g);
+            float d_exp = 1.0f + 1.8f * edge_g * ef;
+            for (int z = 0; z < 12; z++) {
+                float v = f->shape12[z];
+                if (smax > 0.01f) {
+                    v = powf(clampf(v / smax, 0.0f, 1.0f), g_exp) * smax;
+                }
+                int zx = z % 3, zy = z / 3;
+                float ext_ref = smax;
+                if (zy == 0 && zx == 0) ext_ref = fmaxf(ext_N, fmaxf(ext_W, ext_NW));
+                else if (zy == 0 && zx == 2) ext_ref = fmaxf(ext_N, fmaxf(ext_E, ext_NE));
+                else if (zy == 3 && zx == 0) ext_ref = fmaxf(ext_S, fmaxf(ext_W, ext_SW));
+                else if (zy == 3 && zx == 2) ext_ref = fmaxf(ext_S, fmaxf(ext_E, ext_SE));
+                else if (zy == 0) ext_ref = ext_N;
+                else if (zy == 3) ext_ref = ext_S;
+                else if (zx == 0) ext_ref = ext_W;
+                else if (zx == 2) ext_ref = ext_E;
+
+                float ref = fmaxf(v, ext_ref);
+                if (ref > 0.03f && d_exp > 1.01f) {
+                    v = powf(clampf(v / ref, 0.0f, 1.0f), d_exp) * ref;
+                }
+                f->shape_enh[z] = clampf(v, 0.0f, 1.0f);
+            }
         }
     }
 
-    /* 2. Edge-First + Opacity-Aware Serpentine Matching */
+    /* 2. Shape+AISS/HOG+Opacity-Aware Serpentine Matching */
     MaRenderMode rmode = wf->resolved_mode;
     bool pure_binary = (rmode == MA_MODE_PURE);
     bool tonal_only  = (rmode == MA_MODE_TONAL);
 
     const MaGlyph *glyphs = atlas->glyphs;
     int ng = atlas->count;
-    float ef = clampf(cfg->edge_focus, 0.0f, 1.0f);
 
     for (int gy = 0; gy < rows; gy++) {
         memset(err_next, 0, (size_t)cols * sizeof(float));
@@ -198,7 +286,7 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                 continue;
             }
 
-            float edge_gate = clampf((f->edge_str - 0.10f) * 1.45f, 0.0f, 1.0f);
+            float edge_gate = clampf((f->edge_str - 0.08f) * 1.45f, 0.0f, 1.0f);
             float t_cell = clampf(f->t_raw + err_curr[gx], 0.0f, 1.0f);
 
             /* Preserve pure darks/blacks cleanly unless a genuine outline passes through */
@@ -214,32 +302,49 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
             /* Gentle IGN micro-stippling only in non-edge gradients */
             float ign_raw = fmodf(52.9829189f * fmodf(0.06711056f * (float)gx + 0.00583715f * (float)gy, 1.0f), 1.0f);
-            float smooth_mask = (1.0f - edge_gate) * (1.0f - f->shape_gate);
+            float detail_gate = fmaxf(edge_gate, f->shape_gate);
+            float smooth_mask = clampf(1.0f - detail_gate * 1.15f, 0.0f, 1.0f);
             float t_match = clampf(t_cell + (ign_raw - 0.5f) * 0.045f * cfg->dither * smooth_mask, 0.0f, 1.0f);
 
             float fg_t = 1.0f;
             float b_target = t_match;
+            float s_target[12];
 
             if (!pure_binary) {
-                /* True character opacity carries smooth tonal depth without noisy '@' walls */
                 float fl = clampf(cfg->tone_floor, 0.0f, 1.0f);
                 float base_op = (t_cell > 0.005f)
-                    ? clampf(fl + (1.0f - fl) * powf(t_cell, 0.72f), 0.0f, 1.0f)
+                    ? clampf(fl + (1.0f - fl) * powf(t_cell, 0.62f), 0.0f, 1.0f)
                     : 0.0f;
-                /* Outlines pop clearly at elevated crisp opacity */
                 float edge_op = clampf(edge_gate * (0.45f + 0.55f * cfg->edge_boost), 0.0f, 1.0f);
-                fg_t = clampf(fmaxf(base_op, edge_op), 0.02f, 1.0f);
-                b_target = clampf(t_match * 0.90f + edge_gate * 0.10f, 0.0f, 1.0f);
+                fg_t = clampf(fmaxf(base_op, edge_op), 0.08f, 1.0f);
+                b_target = clampf(t_match / fg_t, 0.0f, 1.0f);
+
+                /* Scale enhanced 12D spatial vector into glyph ink domain [0..1] */
+                float s_peak = 0.0f;
+                for (int z = 0; z < 12; z++) {
+                    if (f->shape_enh[z] > s_peak) s_peak = f->shape_enh[z];
+                }
+                float edge_norm_den = fmaxf(0.28f, s_peak);
+                float edge_blend = 0.55f * edge_gate * ef;
+                for (int z = 0; z < 12; z++) {
+                    float v_op = clampf(f->shape_enh[z] / fg_t, 0.0f, 1.0f);
+                    float v_pk = clampf(f->shape_enh[z] / edge_norm_den, 0.0f, 1.0f);
+                    s_target[z] = lerpf(v_op, v_pk, edge_blend);
+                }
+            } else {
+                for (int z = 0; z < 12; z++) s_target[z] = f->shape_enh[z];
             }
 
-            /* Edge-first weighting: let structural strokes win on outlines regardless of flat brightness */
-            float w_tone = tonal_only ? 1.0f : lerpf(1.0f, 0.06f, edge_gate * ef);
-            float w_shape = tonal_only ? 0.06f : (cfg->shape_weight * f->shape_gate * (1.0f + 1.5f * edge_gate * ef));
-            float w_orient = tonal_only ? 0.0f : (cfg->edge_weight * edge_gate * f->coh * (1.0f + 1.6f * ef));
+            /* Balance shape12 + sub-cell HOG + directional orientation + tone */
+            float w_tone   = tonal_only ? 1.0f : lerpf(0.70f, 0.06f, edge_gate * ef);
+            float w_shape  = tonal_only ? 0.12f : (cfg->shape_weight * (0.35f + 1.30f * fmaxf(f->shape_gate, edge_gate * ef)));
+            float w_hog    = tonal_only ? 0.0f : (0.45f * cfg->edge_weight * f->hog_gate * fmaxf(edge_gate, f->shape_gate * 0.70f) * (0.6f + 0.8f * ef));
+            float w_orient = tonal_only ? 0.0f : (0.50f * cfg->edge_weight * edge_gate * f->coh * (0.5f + ef));
             if (rmode == MA_MODE_EDGE) {
-                w_tone *= 0.35f;
+                w_tone *= 0.30f;
                 w_shape *= 1.35f;
-                w_orient *= 1.45f;
+                w_hog *= 1.40f;
+                w_orient *= 1.40f;
             }
 
             int prev_gx = gx - dir;
@@ -253,37 +358,51 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
             for (int gi = 0; gi < ng; gi++) {
                 const MaGlyph *g = &glyphs[gi];
-                /* Don't pick empty space when a strong outline passes through */
                 if (gi == 0 && edge_gate > 0.22f) continue;
 
                 float dt = b_target - g->density;
                 float cost = w_tone * (dt * dt);
+                if (cost >= best_cost) continue;
+
+                /* Calm shading guard: keep featureless flat skies classic, unlock all glyphs on detail/curves */
+                if (smooth_mask > 0.35f) {
+                    if (!g->shading_safe) cost += 0.018f * smooth_mask;
+                    if (gi > 0) cost += 0.012f * smooth_mask * g->coherence;
+                    if (cost >= best_cost) continue;
+                }
 
                 if (w_shape > 0.01f) {
                     float ds = 0.0f;
-                    for (int z = 0; z < 6; z++) {
-                        float d = f->shape[z] - g->shape[z];
+                    for (int z = 0; z < 12; z++) {
+                        float d = s_target[z] - g->shape12[z];
                         ds += d * d;
                     }
-                    cost += w_shape * (ds * (1.0f / 6.0f));
+                    cost += w_shape * (ds * (1.0f / 12.0f));
+                    if (cost >= best_cost) continue;
+                }
+
+                if (w_hog > 0.01f) {
+                    float hdot = 0.0f;
+                    for (int h = 0; h < 16; h++) {
+                        hdot += f->hog16[h] * g->hog16[h];
+                    }
+                    float hdiff = 1.0f - hdot;
+                    if (hdiff < 0.0f) hdiff = 0.0f;
+                    cost += w_hog * (0.5f * hdiff);
+                    if (cost >= best_cost) continue;
                 }
 
                 if (w_orient > 0.02f) {
-                    float dot2 = f->ux * g->ux + f->uy * g->uy; /* cos(2*(theta - theta_g)) */
-                    float align = 0.5f + 0.5f * dot2;           /* 1 = aligned, 0 = orthogonal */
+                    float dot2 = f->ux * g->ux + f->uy * g->uy;
+                    float align = 0.5f + 0.5f * dot2;
                     float e_ori = 1.0f - g->coherence * align;
                     cost += w_orient * e_ori;
                 }
 
-                /* Prefer calm isotropic glyphs in featureless flat regions; save slashes/bars for edges & texture */
-                if (smooth_mask > 0.25f && gi > 0) {
-                    cost += 0.014f * smooth_mask * g->coherence;
-                }
-
-                /* Gentle anti-banding tie-breaker only in featureless gradients (never on edges/lines) */
-                if (smooth_mask > 0.4f && gi > 0) {
-                    if (gi == prev_idx) cost += 0.00045f * smooth_mask;
-                    if (gi == above_idx) cost += 0.00035f * smooth_mask;
+                /* Gentle anti-banding tie-breaker only in featureless gradients */
+                if (smooth_mask > 0.45f && gi > 0) {
+                    if (gi == prev_idx) cost += 0.00050f * smooth_mask;
+                    if (gi == above_idx) cost += 0.00038f * smooth_mask;
                 }
 
                 if (cost < best_cost) {
@@ -294,7 +413,7 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
             float achieved = pure_binary
                 ? glyphs[best_idx].density
-                : clampf(fg_t * (0.45f + 0.55f * glyphs[best_idx].density), 0.0f, 1.0f);
+                : clampf(fg_t * glyphs[best_idx].density, 0.0f, 1.0f);
             float q_err = (f->t_raw > 0.02f)
                 ? clampf(t_cell - achieved, -0.25f, 0.25f) * cfg->dither * (1.0f - 0.80f * edge_gate)
                 : 0.0f;

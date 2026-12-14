@@ -8,7 +8,7 @@ A very lightweight local C99 engine that turns any wallpaper into high-quality m
 - **Hybrid structural + tonal + directional edge engine**:
   - Linear-light Mitchell resampling (`cover`, `contain`, `stretch`) and CIE `L*` perceptual tone mapping.
   - Tile-based CLAHE local contrast with noise-floor gating and pre-quantize unsharp detail boost.
-  - Full-resolution Scharr structure-tensor edge orientation (`|`, `-`, `/`, `\`) combined with 6-zone Gaussian sub-cell shape calibration directly on rasterized FreeType glyphs.
+  - Full-resolution Scharr structure-tensor edge orientation, 12-zone staggered Gaussian shape calibration with external directional contrast enhancement, and 2x2x4-orientation HOG (AISS-inspired) stroke/corner/curve matching across the full ASCII vocabulary (`b d p q L 7 J Y V r c u n m w`, diagonals, punctuation, and fills).
   - Edge-aware serpentine Floyd-Steinberg dithering + Interleaved Gradient Noise micro-stippling + smooth-region isotropy preference (eliminates banding and letter-soup artifacts in smooth skies and gradients).
   - True character opacity shading (`--floor`) paired with pure-black shadow preservation (`--black-floor`) and Weber-contrast + DoG outline priority (`--edge-focus`, `--edge-boost`).
   - Automatic light-paper ink detection (`--mode auto`) so manga/ink sketches render cleanly on dark or light backgrounds without white-block blowout.
@@ -31,7 +31,7 @@ monoascii input.jpg wallpaper.png
 # Pure 2-color binary ink wallpaper
 monoascii input.jpg wallpaper.png --preset crisp
 
-# Fine 7px lattice (~480x120 cells) for dense photography
+# Fine 8px lattice (~384x98 cells) for dense photography
 monoascii input.jpg wallpaper.png --preset fine
 
 # Directional etched line-art for anime, manga, sketches

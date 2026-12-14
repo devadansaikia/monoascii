@@ -124,10 +124,13 @@ typedef struct {
     uint8_t *bitmap;            /* cell_w * cell_h grayscale alpha */
     float raw_density;          /* Mean raw alpha in cell [0..1] */
     float density;              /* Normalized perceptual glyph weight [0..1] */
-    float shape[6];             /* 2x3 Gaussian zone normalized coverages */
+    float shape[6];             /* Legacy 2x3 summary (kept for API compatibility) */
+    float shape12[12];          /* 3x4 staggered Gaussian zone coverages (globally normalized) */
+    float hog16[16];            /* 2x2 quadrants x 4 unsigned orientations (AISS/HOG) */
     float ux;                   /* Double-angle tangent cos(2*theta) */
     float uy;                   /* Double-angle tangent sin(2*theta) */
     float coherence;            /* Orientation anisotropy [0..1] */
+    bool shading_safe;          /* Calm punctuation/shading glyph for flat featureless skies */
 } MaGlyph;
 
 typedef struct {
@@ -139,8 +142,9 @@ typedef struct {
     char family_name[128];
     int count;
     MaGlyph *glyphs;
-    float *zone_weights;        /* 6 * cell_w * cell_h normalized zone kernels */
+    float *zone_weights;        /* 12 * cell_w * cell_h normalized 3x4 zone kernels */
     float max_raw_density;
+    float max_zone_peak;
 } MaFontAtlas;
 
 typedef struct {

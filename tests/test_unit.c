@@ -24,7 +24,7 @@ static void make_tmp_path(char *buf, size_t cap, const char *name) {
 static void test_config_and_themes(void) {
     MaConfig cfg;
     ma_config_default(&cfg);
-    assert(cfg.font_size == 8);
+    assert(cfg.font_size == 10);
     assert(cfg.fit == MA_FIT_COVER);
     assert(cfg.mode == MA_MODE_AUTO);
     assert(cfg.fg[0] == 236 && cfg.bg[0] == 11);
