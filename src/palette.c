@@ -222,13 +222,13 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
 
 const char *ma_preset_help(void) {
     return
-        "  wallpaper  Balanced tonal+structural ASCII for desktops (default)\n"
-        "  crisp      Pure 2-color binary ink with strong shape/edge fidelity\n"
-        "  fine       High-resolution 10px lattice for dense photography\n"
-        "  bold       Graphic 18px poster typography\n"
-        "  etching    Directional edge line-art for manga, sketches, architecture\n"
-        "  crt        Monochrome P31 phosphor green with subtle bloom & vignette\n"
-        "  print      Archival dark ink on warm textured paper";
+        "  wallpaper  Balanced 8px tonal+opacity ASCII with edge focus (default)\n"
+        "  crisp      Pure 2-color 9px binary ink with strong shape/edge fidelity\n"
+        "  fine       High-resolution 7px lattice for dense photography & crosshatch\n"
+        "  bold       Graphic 12px poster typography with minimal charset\n"
+        "  etching    Directional 8px edge line-art for manga, sketches, architecture\n"
+        "  crt        Monochrome P31 phosphor green (9px) with bloom & vignette\n"
+        "  print      Archival dark ink on warm paper (9px) with subtle micro-grain";
 }
 
 static size_t decode_utf8(const char *s, uint32_t *cp) {
