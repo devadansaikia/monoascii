@@ -347,12 +347,6 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                 w_orient *= 1.40f;
             }
 
-            int prev_gx = gx - dir;
-            int prev_idx = (prev_gx >= 0 && prev_gx < cols)
-                ? (int)cells[(size_t)gy * cols + prev_gx].glyph_idx : -1;
-            int above_idx = (gy > 0)
-                ? (int)cells[(size_t)(gy - 1) * cols + gx].glyph_idx : -1;
-
             int best_idx = 0;
             float best_cost = 1e30f;
 
@@ -397,12 +391,6 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                     float align = 0.5f + 0.5f * dot2;
                     float e_ori = 1.0f - g->coherence * align;
                     cost += w_orient * e_ori;
-                }
-
-                /* Gentle anti-banding tie-breaker only in featureless gradients */
-                if (smooth_mask > 0.45f && gi > 0) {
-                    if (gi == prev_idx) cost += 0.00050f * smooth_mask;
-                    if (gi == above_idx) cost += 0.00038f * smooth_mask;
                 }
 
                 if (cost < best_cost) {

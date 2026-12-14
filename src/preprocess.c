@@ -630,17 +630,18 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
             ink[i] = v * alpha[i];
         }
     } else if (rmode == MA_MODE_EDGE) {
-        /* Multi-scale DoG + Weber Scharr etching */
+        /* Multi-scale DoG + Weber Scharr etching respecting edge_focus */
         float *tmp2 = calloc(n, sizeof(float));
         if (tmp2) {
             blur5(work_b, work_a, tmp2, grid_w, grid_h);
             blur5(work_a, tmp2, work_c, grid_w, grid_h);
+            float tone_mix = clampf((1.0f - cfg->edge_focus) * 0.35f, 0.0f, 0.16f);
             for (size_t i = 0; i < n; i++) {
                 float dog = clampf((fabsf(work_b[i] - tmp2[i]) - 0.015f) * 5.0f, 0.0f, 1.0f);
                 float edge = grad_mag[i];
                 float base = light_theme ? (1.0f - work_a[i]) : work_a[i];
                 if (base < cfg->black_floor) base = 0.0f;
-                float v = clampf(fmaxf(edge, dog) * 0.90f + base * 0.16f, 0.0f, 1.0f);
+                float v = clampf(fmaxf(edge, dog) * 0.92f + base * tone_mix, 0.0f, 1.0f);
                 if (cfg->invert) v = 1.0f - v;
                 ink[i] = v * alpha[i];
             }
