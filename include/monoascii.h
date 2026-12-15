@@ -59,7 +59,11 @@ typedef enum {
     MA_OUT_TXT = 4,
     MA_OUT_ANSI = 5,
     MA_OUT_SVG = 6,
-    MA_OUT_PPM = 7
+    MA_OUT_PPM = 7,
+    MA_OUT_MP4 = 8,
+    MA_OUT_MKV = 9,
+    MA_OUT_WEBM = 10,
+    MA_OUT_MOV = 11
 } MaOutputFormat;
 
 typedef struct {
@@ -112,6 +116,14 @@ typedef struct {
     int jpeg_quality;           /* 1..100, default 95 */
     bool preview_ansi;
     bool verbose;
+
+    int threads;                /* 0 = auto CPU cores */
+    int video_crf;              /* 0..51, default 22 */
+    const char *video_preset;   /* NULL = "fast" */
+    const char *video_codec;    /* NULL = "libx264" */
+    float temporal_stability;   /* 0..1 temporal cell deadband & EMA (default 0.75) */
+    float motion_boost;         /* 0..1 moving edge/detail boost (default 0.65) */
+    bool no_audio;              /* Drop audio track when converting video */
 } MaConfig;
 
 typedef struct {
@@ -128,6 +140,7 @@ typedef struct {
     float pure_density;         /* Perceptual full-opacity luminance weight [0..1] */
     float shape[6];             /* Legacy 2x3 summary (kept for API compatibility) */
     float shape12[12];          /* 3x4 staggered Gaussian zone coverages (globally normalized) */
+    float shape_sh[3][12];      /* Pre-shifted shape12 for sh=-1 (0), sh=0 (1), sh=+1 (2) */
     float hog16[16];            /* 2x2 quadrants x 4 unsigned orientations (AISS/HOG) */
     float ux;                   /* Double-angle tangent cos(2*theta) */
     float uy;                   /* Double-angle tangent sin(2*theta) */
@@ -145,6 +158,9 @@ typedef struct {
     int count;
     MaGlyph *glyphs;
     float *zone_weights;        /* 12 * cell_w * cell_h normalized 3x4 zone kernels */
+    float *zone_weights_t;      /* cell_px * 12 transposed [zp * 12 + z] for SIMD extraction */
+    int *sorted_idx;            /* Indices sorted ascending by density */
+    int *sorted_pure_idx;       /* Indices sorted ascending by pure_density */
     float max_raw_density;
     float max_zone_peak;
 } MaFontAtlas;
@@ -157,11 +173,16 @@ typedef struct {
     float *jxx;                 /* Structure tensor xx, grid_w * grid_h */
     float *jxy;                 /* Structure tensor xy, grid_w * grid_h */
     float *jyy;                 /* Structure tensor yy, grid_w * grid_h */
+    float *motion;              /* Optional temporal motion [0..1], grid_w * grid_h */
+    float *cell_mot;            /* Optional per-cell max motion [0..1], mot_cols * rows */
+    int mot_cols;
     int grid_w;
     int grid_h;
     MaRenderMode resolved_mode;
     bool source_is_light_paper;
     bool light_theme;
+    bool full_box;
+    bool owns_buffers;
 } MaWorkField;
 
 typedef struct {
@@ -200,6 +221,12 @@ typedef struct {
     double render_ms;
     double encode_ms;
     double total_ms;
+    int frames;
+    double fps;
+    uint64_t src_bytes;
+    uint64_t out_bytes;
+    uint64_t skipped_cells;
+    uint64_t total_cells;
 } MaStats;
 
 /* Configuration & presets */
@@ -248,8 +275,11 @@ MaError ma_export_ansi(const char *path, const MaGrid *grid, bool to_stdout);
 MaError ma_export_svg(const char *path, const MaGrid *grid, const MaFontAtlas *atlas);
 
 /* High-level pipeline */
+bool ma_is_video_path(const char *path);
 MaError ma_process_file(const char *in_path, const char *out_path,
                         const MaConfig *cfg, MaStats *stats);
+MaError ma_process_video(const char *in_path, const char *out_path,
+                         const MaConfig *cfg, MaStats *stats);
 
 #ifdef __cplusplus
 }

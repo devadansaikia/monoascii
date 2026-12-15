@@ -1,9 +1,10 @@
 CC       := gcc
-CFLAGS   := -std=c99 -O3 -Wall -Wextra -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L
+SIMD_FLAGS := $(shell grep -qw avx2 /proc/cpuinfo 2>/dev/null && echo "-mavx2 -mfma")
+CFLAGS   := -std=c99 -O2 -ftree-vectorize -fno-math-errno -ffp-contract=fast $(SIMD_FLAGS) -Wall -Wextra -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L
 INCLUDES := -Iinclude $(shell pkg-config --cflags freetype2 fontconfig libpng libjpeg libwebp)
 LIBS     := $(shell pkg-config --libs freetype2 fontconfig libpng libjpeg libwebp) -lz -lm -lpthread
 
-SRCS     := src/image_io.c src/font.c src/preprocess.c src/engine.c src/palette.c
+SRCS     := src/image_io.c src/font.c src/preprocess.c src/engine.c src/palette.c src/workers.c src/video.c
 OBJS     := $(patsubst src/%.c,build/%.o,$(SRCS))
 MAIN_OBJ := build/main.o
 BIN      := build/monoascii
@@ -15,20 +16,20 @@ PREFIX   ?= $(HOME)/.local
 
 all: $(BIN)
 
-build/%.o: src/%.c include/monoascii.h
+build/%.o: src/%.c include/monoascii.h include/ma_internal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
 $(BIN): $(OBJS) $(MAIN_OBJ)
 	$(CC) $(CFLAGS) $(OBJS) $(MAIN_OBJ) -o $@ $(LIBS)
 
-test: $(OBJS) tests/test_unit.c include/monoascii.h
+test: $(OBJS) tests/test_unit.c include/monoascii.h include/ma_internal.h
 	@mkdir -p build
 	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(INCLUDES) \
 		$(SRCS) tests/test_unit.c -o $(TEST_BIN) $(LIBS)
 	./$(TEST_BIN)
 
-asan: $(SRCS) tests/test_unit.c include/monoascii.h
+asan: $(SRCS) tests/test_unit.c include/monoascii.h include/ma_internal.h
 	@mkdir -p build
 	$(CC) -std=c99 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 		-Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(INCLUDES) \

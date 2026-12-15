@@ -54,9 +54,16 @@ static void print_usage(const char *prog) {
         "      --vignette <f>        Subtle corner vignette 0..1 (default: 0.0)\n"
         "      --bloom <f>           Phosphor glow 0..1 (default: 0.0)\n"
         "      --grain <f>           Monochrome micro-grain 0..1 (default: 0.0)\n"
-        "      --format <fmt>        auto | png | jpg | webp | svg | txt | ansi | ppm\n"
+        "      --format <fmt>        auto | png | jpg | webp | svg | txt | ansi | ppm | mp4 | mkv | webm | mov\n"
         "      --quality <1..100>    JPEG quality (default: 95)\n"
-        "      --batch <dir>         Convert all images inside directory\n"
+        "      --threads <N>         Worker threads (0 = auto CPU cores)\n"
+        "      --crf <0..51>         Video CRF quality (default: 31)\n"
+        "      --video-preset <name> Video encoder preset (default: fast)\n"
+        "      --video-codec <name>  Video encoder codec (default: libx264)\n"
+        "      --temporal <0..1>     Temporal cell stability / anti-flicker (default: 0.75)\n"
+        "      --motion-boost <0..1> Dynamic moving edge clarity boost (default: 0.65)\n"
+        "      --no-audio            Drop audio stream on video conversion\n"
+        "      --batch <dir>         Convert all images/videos inside directory\n"
         "      --outdir <dir>        Output directory for --batch (required with --batch)\n"
         "      --preview             Print ANSI preview to terminal\n"
         "      --list-themes         Show built-in monochrome palettes\n"
@@ -138,8 +145,31 @@ static const char *ext_for_fmt(MaOutputFormat fmt) {
     case MA_OUT_ANSI: return "ansi";
     case MA_OUT_SVG:  return "svg";
     case MA_OUT_PPM:  return "ppm";
+    case MA_OUT_MP4:  return "mp4";
+    case MA_OUT_MKV:  return "mkv";
+    case MA_OUT_WEBM: return "webm";
+    case MA_OUT_MOV:  return "mov";
     default:          return "png";
     }
+}
+
+static bool is_video_fmt(MaOutputFormat fmt) {
+    return fmt == MA_OUT_MP4 || fmt == MA_OUT_MKV || fmt == MA_OUT_WEBM || fmt == MA_OUT_MOV;
+}
+
+typedef struct {
+    char name[256];
+    bool is_link;
+    bool is_vid;
+    dev_t dev;
+    ino_t ino;
+} BatchEntry;
+
+static int cmp_batch_entry(const void *a, const void *b) {
+    const BatchEntry *ea = (const BatchEntry *)a;
+    const BatchEntry *eb = (const BatchEntry *)b;
+    if (ea->is_link != eb->is_link) return ea->is_link ? 1 : -1;
+    return strcmp(ea->name, eb->name);
 }
 
 static int run_batch(const char *in_dir, const char *out_dir, const MaConfig *cfg) {
@@ -150,39 +180,91 @@ static int run_batch(const char *in_dir, const char *out_dir, const MaConfig *cf
         return 1;
     }
 
-    const char *ext = ext_for_fmt(cfg->out_format);
+    size_t count = 0, cap = 32;
+    BatchEntry *entries = malloc(cap * sizeof(*entries));
+    if (!entries) {
+        closedir(d);
+        return 1;
+    }
+
     int ok_cnt = 0, fail_cnt = 0;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
-        if (!is_image_ext(ent->d_name)) continue;
+        bool is_vid = ma_is_video_path(ent->d_name);
+        if (!is_vid && !is_image_ext(ent->d_name)) continue;
 
-        char in_path[1024], out_path[1024], out_name[512];
+        char in_path[1024];
         snprintf(in_path, sizeof(in_path), "%s/%s", in_dir, ent->d_name);
 
-        struct stat st;
+        struct stat lst, st;
+        bool is_link = (lstat(in_path, &lst) == 0 && S_ISLNK(lst.st_mode));
         if (stat(in_path, &st) != 0 || !S_ISREG(st.st_mode)) {
             fprintf(stderr, "warn: skipping '%s' (%s)\n", in_path, strerror(errno));
             fail_cnt++;
             continue;
         }
 
-        default_out_name(ent->d_name, out_name, sizeof(out_name), ext);
+        if (count == cap) {
+            size_t ncap = cap * 2;
+            BatchEntry *tmp = realloc(entries, ncap * sizeof(*entries));
+            if (!tmp) break;
+            entries = tmp;
+            cap = ncap;
+        }
+        BatchEntry *be = &entries[count++];
+        snprintf(be->name, sizeof(be->name), "%s", ent->d_name);
+        be->is_link = is_link;
+        be->is_vid = is_vid;
+        be->dev = st.st_dev;
+        be->ino = st.st_ino;
+    }
+    closedir(d);
+
+    qsort(entries, count, sizeof(*entries), cmp_batch_entry);
+
+    for (size_t i = 0; i < count; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < i; j++) {
+            if (entries[j].dev == entries[i].dev && entries[j].ino == entries[i].ino) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        char in_path[1024], out_path[1024], out_name[512];
+        snprintf(in_path, sizeof(in_path), "%s/%s", in_dir, entries[i].name);
+
+        const char *ext = (cfg->out_format != MA_OUT_AUTO)
+            ? ext_for_fmt(cfg->out_format)
+            : (entries[i].is_vid ? "mp4" : "png");
+        default_out_name(entries[i].name, out_name, sizeof(out_name), ext);
         snprintf(out_path, sizeof(out_path), "%s/%s", out_dir, out_name);
 
         MaStats stats = {0};
-        MaError err = ma_process_file(in_path, out_path, cfg, &stats);
+        MaError err = (entries[i].is_vid || is_video_fmt(cfg->out_format))
+            ? ma_process_video(in_path, out_path, cfg, &stats)
+            : ma_process_file(in_path, out_path, cfg, &stats);
         if (err == MA_OK) {
             ok_cnt++;
-            printf("[%d] %s -> %s (%dx%d, %dx%d cells, mode=%s, %.1f ms)\n",
-                   ok_cnt, ent->d_name, out_path, stats.out_w, stats.out_h,
-                   stats.cols, stats.rows, mode_name(stats.resolved_mode), stats.total_ms);
+            if (stats.frames > 0) {
+                printf("[%d] %s -> %s (%dx%d @ %.2ffps, %d frames, %.1f ms/f, %.2f MB -> %.2f MB)\n",
+                       ok_cnt, entries[i].name, out_path, stats.out_w, stats.out_h,
+                       stats.fps, stats.frames, stats.total_ms / stats.frames,
+                       (double)stats.src_bytes / (1024.0 * 1024.0),
+                       (double)stats.out_bytes / (1024.0 * 1024.0));
+            } else {
+                printf("[%d] %s -> %s (%dx%d, %dx%d cells, mode=%s, %.1f ms)\n",
+                       ok_cnt, entries[i].name, out_path, stats.out_w, stats.out_h,
+                       stats.cols, stats.rows, mode_name(stats.resolved_mode), stats.total_ms);
+            }
         } else {
             fail_cnt++;
             fprintf(stderr, "warn: failed '%s': %s\n", in_path, ma_strerror(err));
         }
     }
-    closedir(d);
+    free(entries);
     printf("Batch complete: %d succeeded, %d failed/skipped.\n", ok_cnt, fail_cnt);
     return (ok_cnt > 0 && fail_cnt == 0) ? 0 : (ok_cnt == 0 ? 1 : 0);
 }
@@ -402,6 +484,10 @@ int main(int argc, char **argv) {
             else if (strcasecmp(f, "ansi") == 0) cfg.out_format = MA_OUT_ANSI;
             else if (strcasecmp(f, "svg") == 0) cfg.out_format = MA_OUT_SVG;
             else if (strcasecmp(f, "ppm") == 0) cfg.out_format = MA_OUT_PPM;
+            else if (strcasecmp(f, "mp4") == 0) cfg.out_format = MA_OUT_MP4;
+            else if (strcasecmp(f, "mkv") == 0) cfg.out_format = MA_OUT_MKV;
+            else if (strcasecmp(f, "webm") == 0) cfg.out_format = MA_OUT_WEBM;
+            else if (strcasecmp(f, "mov") == 0) cfg.out_format = MA_OUT_MOV;
             else { fprintf(stderr, "error: unknown format '%s'\n", f); return 2; }
         } else if (strcmp(a, "--quality") == 0) {
             NEED_ARG();
@@ -409,6 +495,28 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "error: --quality must be 1..100\n");
                 return 2;
             }
+        } else if (strcmp(a, "--threads") == 0) {
+            NEED_ARG();
+            if (!parse_int(argv[++i], &cfg.threads) || cfg.threads < 0 || cfg.threads > 64) {
+                fprintf(stderr, "error: --threads must be 0..64\n");
+                return 2;
+            }
+        } else if (strcmp(a, "--crf") == 0) {
+            NEED_ARG();
+            if (!parse_int(argv[++i], &cfg.video_crf) || cfg.video_crf < 0 || cfg.video_crf > 51) {
+                fprintf(stderr, "error: --crf must be 0..51\n");
+                return 2;
+            }
+        } else if (strcmp(a, "--video-preset") == 0) {
+            NEED_ARG(); cfg.video_preset = argv[++i];
+        } else if (strcmp(a, "--video-codec") == 0) {
+            NEED_ARG(); cfg.video_codec = argv[++i];
+        } else if (strcmp(a, "--temporal") == 0) {
+            NEED_ARG(); if (!parse_float(argv[++i], &cfg.temporal_stability)) return 2;
+        } else if (strcmp(a, "--motion-boost") == 0) {
+            NEED_ARG(); if (!parse_float(argv[++i], &cfg.motion_boost)) return 2;
+        } else if (strcmp(a, "--no-audio") == 0) {
+            cfg.no_audio = true;
         } else if (strcmp(a, "--preview") == 0) {
             cfg.preview_ansi = true;
         } else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) {
@@ -440,38 +548,74 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    bool video_mode = ma_is_video_path(in_path) ||
+                      (out_path && ma_is_video_path(out_path)) ||
+                      is_video_fmt(cfg.out_format);
+
     char out_buf[1024];
     if (!out_path) {
-        if (cfg.preview_ansi && cfg.out_format == MA_OUT_AUTO) {
+        if (cfg.preview_ansi && cfg.out_format == MA_OUT_AUTO && !video_mode) {
             /* Preview-only quick mode without writing disk file */
             cfg.out_format = MA_OUT_ANSI;
             out_path = "-";
             cfg.preview_ansi = false;
         } else {
-            default_out_name(in_path, out_buf, sizeof(out_buf), ext_for_fmt(cfg.out_format));
+            const char *ext = (cfg.out_format != MA_OUT_AUTO)
+                ? ext_for_fmt(cfg.out_format)
+                : (video_mode ? "mp4" : "png");
+            default_out_name(in_path, out_buf, sizeof(out_buf), ext);
             out_path = out_buf;
         }
     }
 
     MaStats stats = {0};
-    MaError err = ma_process_file(in_path, out_path, &cfg, &stats);
+    MaError err = video_mode
+        ? ma_process_video(in_path, out_path, &cfg, &stats)
+        : ma_process_file(in_path, out_path, &cfg, &stats);
     if (err != MA_OK) {
         fprintf(stderr, "error: %s (%s -> %s)\n", ma_strerror(err), in_path, out_path);
         return 1;
     }
 
     if (cfg.verbose || strcmp(out_path, "-") != 0) {
-        fprintf(stderr,
-                "%s  %dx%d  %dx%d cells (%dx%dpx)  mode=%s  %.1f ms",
-                out_path, stats.out_w, stats.out_h, stats.cols, stats.rows,
-                stats.cell_w, stats.cell_h, mode_name(stats.resolved_mode), stats.total_ms);
-        if (cfg.verbose) {
+        if (video_mode && stats.frames > 0) {
+            double proc_fps = (stats.total_ms > 0.0) ? ((double)stats.frames * 1000.0 / stats.total_ms) : 0.0;
+            double compute_ms = stats.prep_ms + stats.match_ms + stats.render_ms;
+            double compute_fps = (compute_ms > 0.0) ? ((double)stats.frames * 1000.0 / compute_ms) : 0.0;
+            double skip_pct = (stats.total_cells > 0)
+                ? (100.0 * (double)stats.skipped_cells / (double)stats.total_cells)
+                : 0.0;
             fprintf(stderr,
-                    " [decode=%.1f prep=%.1f match=%.1f render=%.1f encode=%.1f]",
-                    stats.decode_ms, stats.prep_ms, stats.match_ms,
-                    stats.render_ms, stats.encode_ms);
+                    "%s  %dx%d@%.2ffps (%d frames)  %dx%d cells (%dx%dpx)  mode=%s  %.2f s (wall=%.1f fps, compute=%.1f fps, skip=%.1f%%, %.2fMB->%.2fMB)",
+                    out_path, stats.out_w, stats.out_h, stats.fps, stats.frames,
+                    stats.cols, stats.rows, stats.cell_w, stats.cell_h,
+                    mode_name(stats.resolved_mode),
+                    stats.total_ms / 1000.0, proc_fps, compute_fps, skip_pct,
+                    (double)stats.src_bytes / (1024.0 * 1024.0),
+                    (double)stats.out_bytes / (1024.0 * 1024.0));
+            if (cfg.verbose) {
+                fprintf(stderr,
+                        " [dec_wait=%.1fms/f prep=%.2fms/f match=%.2fms/f render=%.2fms/f enc_wait=%.1fms/f]",
+                        stats.decode_ms / stats.frames,
+                        stats.prep_ms / stats.frames,
+                        stats.match_ms / stats.frames,
+                        stats.render_ms / stats.frames,
+                        stats.encode_ms / stats.frames);
+            }
+            fputc('\n', stderr);
+        } else {
+            fprintf(stderr,
+                    "%s  %dx%d  %dx%d cells (%dx%dpx)  mode=%s  %.1f ms",
+                    out_path, stats.out_w, stats.out_h, stats.cols, stats.rows,
+                    stats.cell_w, stats.cell_h, mode_name(stats.resolved_mode), stats.total_ms);
+            if (cfg.verbose) {
+                fprintf(stderr,
+                        " [decode=%.1f prep=%.1f match=%.1f render=%.1f encode=%.1f]",
+                        stats.decode_ms, stats.prep_ms, stats.match_ms,
+                        stats.render_ms, stats.encode_ms);
+            }
+            fputc('\n', stderr);
         }
-        fputc('\n', stderr);
     }
     return 0;
 }

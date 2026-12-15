@@ -27,6 +27,7 @@ static void test_config_and_themes(void) {
     assert(cfg.font_size == 10);
     assert(cfg.fit == MA_FIT_COVER);
     assert(cfg.mode == MA_MODE_AUTO);
+    assert(cfg.video_crf == 31);
     assert(cfg.fg[0] == 236 && cfg.bg[0] == 11);
 
     size_t n_themes = 0;
@@ -455,6 +456,50 @@ static void test_light_backdrop_vs_bright_photo_auto(void) {
     unlink(p_out);
 }
 
+static void test_video_pipeline_and_temporal_lock(void) {
+    char in_mp4[256], out_mp4[256];
+    make_tmp_path(in_mp4, sizeof(in_mp4), "vid_in.mp4");
+    make_tmp_path(out_mp4, sizeof(out_mp4), "vid_out.mp4");
+
+    /* Generate a tiny 60fps 18-frame test MP4 with a moving bright bar on a dark static background */
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+        "ffmpeg -y -hide_banner -v error "
+        "-f lavfi -i \"color=c=black:s=320x200:r=60:d=0.3\" "
+        "-f lavfi -i \"color=c=white:s=40x80:r=60:d=0.3\" "
+        "-filter_complex \"[0][1]overlay=x='20+t*400':y=60:shortest=1\" "
+        "-c:v libx264 -preset ultrafast -pix_fmt yuv420p \"%s\"", in_mp4);
+    assert(system(cmd) == 0);
+
+    MaConfig cfg;
+    ma_config_default(&cfg);
+    cfg.width = 320;
+    cfg.height = 200;
+    cfg.font_size = 10;
+    cfg.video_preset = "ultrafast";
+    cfg.video_crf = 22;
+
+    assert(ma_is_video_path(in_mp4));
+    assert(ma_is_video_path(out_mp4));
+    assert(ma_infer_format(out_mp4) == MA_OUT_MP4);
+
+    MaStats st = {0};
+    assert(ma_process_video(in_mp4, out_mp4, &cfg, &st) == MA_OK);
+    assert(st.frames == 18);
+    assert(fabs(st.fps - 60.0) < 0.05);
+    assert(st.out_bytes > 500);
+    assert(st.total_cells > 0 && st.skipped_cells > (st.total_cells / 4));
+
+    /* Verify ffprobe reads back exact 60fps and 18 frames */
+    snprintf(cmd, sizeof(cmd),
+        "ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate,nb_frames "
+        "-of csv=p=0 \"%s\" | grep -q '^60/1,18$'", out_mp4);
+    assert(system(cmd) == 0);
+
+    unlink(in_mp4);
+    unlink(out_mp4);
+}
+
 int main(void) {
     printf("Running monoascii unit tests...\n");
     RUN_TEST(test_config_and_themes);
@@ -465,6 +510,7 @@ int main(void) {
     RUN_TEST(test_auto_ink_and_alpha_and_exports);
     RUN_TEST(test_auto_tone_hybrid_and_pure_mode);
     RUN_TEST(test_light_backdrop_vs_bright_photo_auto);
+    RUN_TEST(test_video_pipeline_and_temporal_lock);
     printf("All %d unit tests passed.\n", g_pass);
     return 0;
 }

@@ -77,6 +77,14 @@ void ma_config_default(MaConfig *cfg) {
     cfg->jpeg_quality = 95;
     cfg->preview_ansi = false;
     cfg->verbose = false;
+
+    cfg->threads = 0;
+    cfg->video_crf = 31;
+    cfg->video_preset = NULL;
+    cfg->video_codec = NULL;
+    cfg->temporal_stability = 0.75f;
+    cfg->motion_boost = 0.65f;
+    cfg->no_audio = false;
 }
 
 const MaTheme *ma_find_theme(const char *name) {
@@ -329,7 +337,21 @@ MaOutputFormat ma_infer_format(const char *path) {
     if (strcasecmp(dot, ".ansi") == 0 || strcasecmp(dot, ".ans") == 0) return MA_OUT_ANSI;
     if (strcasecmp(dot, ".svg") == 0) return MA_OUT_SVG;
     if (strcasecmp(dot, ".ppm") == 0) return MA_OUT_PPM;
+    if (strcasecmp(dot, ".mp4") == 0) return MA_OUT_MP4;
+    if (strcasecmp(dot, ".mkv") == 0) return MA_OUT_MKV;
+    if (strcasecmp(dot, ".webm") == 0) return MA_OUT_WEBM;
+    if (strcasecmp(dot, ".mov") == 0) return MA_OUT_MOV;
     return MA_OUT_PNG;
+}
+
+bool ma_is_video_path(const char *path) {
+    if (!path) return false;
+    const char *dot = strrchr(path, '.');
+    if (!dot) return false;
+    return strcasecmp(dot, ".mp4") == 0 || strcasecmp(dot, ".mkv") == 0 ||
+           strcasecmp(dot, ".webm") == 0 || strcasecmp(dot, ".mov") == 0 ||
+           strcasecmp(dot, ".m4v") == 0 || strcasecmp(dot, ".avi") == 0 ||
+           strcasecmp(dot, ".gif") == 0;
 }
 
 void ma_detect_screen_size(int *out_w, int *out_h) {

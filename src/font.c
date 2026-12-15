@@ -265,9 +265,18 @@ MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
     int baseline = asc + (cell_h - tight_h) / 2;
 
     float *zw = build_zone_weights(cell_w, cell_h);
+    size_t cell_px_init = (size_t)cell_w * (size_t)cell_h;
+    float *zwt = zw ? malloc(cell_px_init * 16 * sizeof(float)) : NULL;
+    if (zw && zwt) {
+        for (size_t p = 0; p < cell_px_init; p++) {
+            for (int z = 0; z < 12; z++) zwt[p * 16 + (size_t)z] = zw[(size_t)z * cell_px_init + p];
+            for (int z = 12; z < 16; z++) zwt[p * 16 + (size_t)z] = 0.0f;
+        }
+    }
     MaGlyph *glyphs = calloc((size_t)num_codepoints, sizeof(MaGlyph));
-    if (!zw || !glyphs) {
+    if (!zw || !zwt || !glyphs) {
         free(zw);
+        free(zwt);
         free(glyphs);
         FT_Done_Face(face);
         FT_Done_FreeType(ft);
@@ -281,6 +290,7 @@ MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
     out->count = num_codepoints;
     out->glyphs = glyphs;
     out->zone_weights = zw;
+    out->zone_weights_t = zwt;
 
     size_t cell_px = (size_t)cell_w * (size_t)cell_h;
     float max_raw = 0.0f;
@@ -381,6 +391,16 @@ MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
             float v = glyphs[i].shape12[z] / max_zp;
             glyphs[i].shape12[z] = (v > 1.0f) ? 1.0f : v;
         }
+        for (int si = 0; si < 3; si++) {
+            int sh = si - 1;
+            for (int zy = 0; zy < 4; zy++) {
+                for (int zx = 0; zx < 3; zx++) {
+                    int gzx = zx - sh;
+                    glyphs[i].shape_sh[si][zy * 3 + zx] =
+                        (gzx >= 0 && gzx < 3) ? glyphs[i].shape12[zy * 3 + gzx] : 0.0f;
+                }
+            }
+        }
 
         /* Populate 2x3 summary into legacy shape[6] */
         for (int zy = 0; zy < 3; zy++) {
@@ -391,6 +411,42 @@ MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
                                                    glyphs[i].shape12[r1 * 3 + 1] + glyphs[i].shape12[r1 * 3 + 2]);
         }
     }
+
+    int *sorted_idx = malloc((size_t)num_codepoints * sizeof(int));
+    int *sorted_pure = malloc((size_t)num_codepoints * sizeof(int));
+    if (!sorted_idx || !sorted_pure) {
+        free(sorted_idx);
+        free(sorted_pure);
+        ma_font_atlas_free(out);
+        FT_Done_Face(face);
+        FT_Done_FreeType(ft);
+        return MA_ERR_MEM;
+    }
+    for (int i = 0; i < num_codepoints; i++) {
+        sorted_idx[i] = i;
+        sorted_pure[i] = i;
+    }
+    for (int i = 1; i < num_codepoints; i++) {
+        int ki = sorted_idx[i];
+        float kd = glyphs[ki].density;
+        int j = i - 1;
+        while (j >= 0 && glyphs[sorted_idx[j]].density > kd) {
+            sorted_idx[j + 1] = sorted_idx[j];
+            j--;
+        }
+        sorted_idx[j + 1] = ki;
+
+        int kp = sorted_pure[i];
+        float kpd = glyphs[kp].pure_density;
+        j = i - 1;
+        while (j >= 0 && glyphs[sorted_pure[j]].pure_density > kpd) {
+            sorted_pure[j + 1] = sorted_pure[j];
+            j--;
+        }
+        sorted_pure[j + 1] = kp;
+    }
+    out->sorted_idx = sorted_idx;
+    out->sorted_pure_idx = sorted_pure;
 
     FT_Done_Face(face);
     FT_Done_FreeType(ft);
@@ -406,5 +462,8 @@ void ma_font_atlas_free(MaFontAtlas *atlas) {
         free(atlas->glyphs);
     }
     free(atlas->zone_weights);
+    free(atlas->zone_weights_t);
+    free(atlas->sorted_idx);
+    free(atlas->sorted_pure_idx);
     memset(atlas, 0, sizeof(*atlas));
 }

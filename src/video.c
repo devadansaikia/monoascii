@@ -1,0 +1,773 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "monoascii.h"
+#include "ma_internal.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct {
+    int src_w;
+    int src_h;
+    char r_fps[64];
+    char avg_fps[64];
+    double fps;
+    int64_t nb_frames;
+    double duration;
+    bool pc_range;
+    bool has_audio;
+} VideoProbe;
+
+static double parse_ratio(const char *s) {
+    if (!s || !s[0]) return 0.0;
+    double num = 0.0, den = 1.0;
+    if (sscanf(s, "%lf/%lf", &num, &den) == 2 && den > 0.0) {
+        return num / den;
+    }
+    double v = strtod(s, NULL);
+    return (v > 0.0) ? v : 0.0;
+}
+
+static bool write_all(int fd, const uint8_t *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, buf + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += (size_t)w;
+    }
+    return true;
+}
+
+static ssize_t read_all(int fd, uint8_t *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = read(fd, buf + off, n - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) break;
+        off += (size_t)r;
+    }
+    return (ssize_t)off;
+}
+
+static void enlarge_pipe(int fd) {
+#ifdef F_SETPIPE_SZ
+    (void)fcntl(fd, F_SETPIPE_SZ, 4 * 1024 * 1024);
+#else
+    (void)fd;
+#endif
+}
+
+static MaError probe_video(const char *in_path, VideoProbe *vp) {
+    memset(vp, 0, sizeof(*vp));
+    snprintf(vp->r_fps, sizeof(vp->r_fps), "30/1");
+    snprintf(vp->avg_fps, sizeof(vp->avg_fps), "30/1");
+
+    int pfd[2];
+    if (pipe(pfd) != 0) return MA_ERR_IO;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return MA_ERR_IO;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *const argv[] = {
+            "ffprobe", "-v", "error",
+            "-show_entries",
+            "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration,color_range",
+            "-of", "default=noprint_wrappers=1",
+            (char *)in_path,
+            NULL
+        };
+        execvp("ffprobe", argv);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    char buf[8192];
+    size_t len = 0;
+    for (;;) {
+        if (len + 1 >= sizeof(buf)) break;
+        ssize_t r = read(pfd[0], buf + len, sizeof(buf) - 1 - len);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        len += (size_t)r;
+    }
+    buf[len] = '\0';
+    close(pfd[0]);
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return MA_ERR_IO;
+    }
+
+    /* Parse stream blocks separated by codec_type= */
+    bool in_video = false;
+    bool got_video = false;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line;
+        const char *v = eq + 1;
+
+        if (strcmp(k, "codec_type") == 0) {
+            if (strcmp(v, "video") == 0 && !got_video) {
+                in_video = true;
+                got_video = true;
+            } else {
+                in_video = false;
+                if (strcmp(v, "audio") == 0) vp->has_audio = true;
+            }
+            continue;
+        }
+        if (!in_video) continue;
+
+        if (strcmp(k, "width") == 0) vp->src_w = atoi(v);
+        else if (strcmp(k, "height") == 0) vp->src_h = atoi(v);
+        else if (strcmp(k, "r_frame_rate") == 0) snprintf(vp->r_fps, sizeof(vp->r_fps), "%s", v);
+        else if (strcmp(k, "avg_frame_rate") == 0) snprintf(vp->avg_fps, sizeof(vp->avg_fps), "%s", v);
+        else if (strcmp(k, "nb_frames") == 0 && strcmp(v, "N/A") != 0) vp->nb_frames = atoll(v);
+        else if (strcmp(k, "duration") == 0 && strcmp(v, "N/A") != 0) vp->duration = strtod(v, NULL);
+        else if (strcmp(k, "color_range") == 0 && strcmp(v, "pc") == 0) vp->pc_range = true;
+    }
+
+    if (!got_video || vp->src_w <= 0 || vp->src_h <= 0) {
+        return MA_ERR_FORMAT;
+    }
+
+    double r_fps = parse_ratio(vp->r_fps);
+    double a_fps = parse_ratio(vp->avg_fps);
+    if ((r_fps <= 0.0 || r_fps > 240.0) && a_fps > 0.0 && a_fps <= 240.0) {
+        snprintf(vp->r_fps, sizeof(vp->r_fps), "%s", vp->avg_fps);
+        vp->fps = a_fps;
+    } else if (r_fps > 0.0) {
+        vp->fps = r_fps;
+    } else {
+        snprintf(vp->r_fps, sizeof(vp->r_fps), "30/1");
+        vp->fps = 30.0;
+    }
+    return MA_OK;
+}
+
+static void resolve_video_focus(const MaConfig *cfg, float *fx, float *fy) {
+    *fx = 0.5f;
+    *fy = 0.5f;
+    switch (cfg->gravity) {
+    case MA_GRAVITY_TOP:    *fy = 0.0f; break;
+    case MA_GRAVITY_BOTTOM: *fy = 1.0f; break;
+    case MA_GRAVITY_LEFT:   *fx = 0.0f; break;
+    case MA_GRAVITY_RIGHT:  *fx = 1.0f; break;
+    default: break;
+    }
+    if (cfg->focus_x >= 0.0f && cfg->focus_x <= 1.0f) *fx = cfg->focus_x;
+    if (cfg->focus_y >= 0.0f && cfg->focus_y <= 1.0f) *fy = cfg->focus_y;
+}
+
+/* Async double-buffered decoder reader & encoder writer threads */
+typedef struct {
+    int fd;
+    size_t frame_bytes;
+    uint8_t *buf[2];
+    ssize_t bytes_read[2];
+    bool eof[2];
+    bool ready[2];
+    bool stop;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t th;
+} AsyncReader;
+
+static void *reader_thread(void *arg) {
+    AsyncReader *ar = (AsyncReader *)arg;
+    int slot = 0;
+    for (;;) {
+        pthread_mutex_lock(&ar->mu);
+        while (!ar->stop && ar->ready[slot]) {
+            pthread_cond_wait(&ar->cv, &ar->mu);
+        }
+        if (ar->stop) {
+            pthread_mutex_unlock(&ar->mu);
+            break;
+        }
+        pthread_mutex_unlock(&ar->mu);
+
+        ssize_t n = read_all(ar->fd, ar->buf[slot], ar->frame_bytes);
+        bool is_eof = (n <= 0 || (size_t)n < ar->frame_bytes);
+
+        pthread_mutex_lock(&ar->mu);
+        ar->bytes_read[slot] = n;
+        ar->eof[slot] = is_eof;
+        ar->ready[slot] = true;
+        pthread_cond_signal(&ar->cv);
+        pthread_mutex_unlock(&ar->mu);
+
+        if (is_eof) break;
+        slot ^= 1;
+    }
+    return NULL;
+}
+
+typedef struct {
+    int fd;
+    size_t frame_bytes;
+    uint8_t *buf[2];
+    bool pending[2];
+    int write_idx;
+    bool stop;
+    bool err;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t th;
+} AsyncWriter;
+
+static void *writer_thread(void *arg) {
+    AsyncWriter *aw = (AsyncWriter *)arg;
+    int slot = 0;
+    for (;;) {
+        pthread_mutex_lock(&aw->mu);
+        while (!aw->pending[slot] && !aw->stop) {
+            pthread_cond_wait(&aw->cv, &aw->mu);
+        }
+        if (!aw->pending[slot] && aw->stop) {
+            pthread_mutex_unlock(&aw->mu);
+            break;
+        }
+        pthread_mutex_unlock(&aw->mu);
+
+        if (!aw->err && !write_all(aw->fd, aw->buf[slot], aw->frame_bytes)) {
+            pthread_mutex_lock(&aw->mu);
+            aw->err = true;
+            pthread_mutex_unlock(&aw->mu);
+        }
+
+        pthread_mutex_lock(&aw->mu);
+        aw->pending[slot] = false;
+        pthread_cond_signal(&aw->cv);
+        pthread_mutex_unlock(&aw->mu);
+
+        slot ^= 1;
+    }
+    return NULL;
+}
+
+static void print_log_tail(const char *path, const char *label) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    char tmp[1024];
+    size_t n = fread(tmp, 1, sizeof(tmp) - 1, fp);
+    fclose(fp);
+    if (n > 0) {
+        tmp[n] = '\0';
+        fprintf(stderr, "%s stderr:\n%s\n", label, tmp);
+    }
+}
+
+MaError ma_process_video(const char *in_path, const char *out_path,
+                         const MaConfig *cfg, MaStats *stats) {
+    if (!in_path || !out_path || !cfg) return MA_ERR_ARG;
+
+    double t_start = ma_now_ms();
+    struct sigaction old_sa, ign_sa;
+    memset(&ign_sa, 0, sizeof(ign_sa));
+    ign_sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &ign_sa, &old_sa);
+
+    VideoProbe vp;
+    MaError err = probe_video(in_path, &vp);
+    if (err != MA_OK) {
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return err;
+    }
+
+    int out_w = cfg->width;
+    int out_h = cfg->height;
+    if (out_w <= 0 || out_h <= 0) {
+        int dw = 1920, dh = 1080;
+        ma_detect_screen_size(&dw, &dh);
+        if (out_w <= 0) out_w = dw;
+        if (out_h <= 0) out_h = dh;
+    }
+    out_w &= ~1;
+    out_h &= ~1;
+    if (out_w < 64 || out_h < 64) {
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return MA_ERR_ARG;
+    }
+
+    int charset_cnt = 0;
+    uint32_t *cps = ma_build_charset(cfg->charset, cfg->custom_chars, &charset_cnt);
+    if (!cps) {
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return MA_ERR_MEM;
+    }
+
+    int px_size = (cfg->font_size > 0) ? cfg->font_size : 14;
+    MaFontAtlas atlas = {0};
+    if (cfg->cols > 0) {
+        MaFontAtlas probe = {0};
+        err = ma_font_build_atlas(cfg, 20, cps, charset_cnt, &probe);
+        if (err != MA_OK) { free(cps); sigaction(SIGPIPE, &old_sa, NULL); return err; }
+        double cw_ratio = (double)probe.cell_w / 20.0;
+        ma_font_atlas_free(&probe);
+        px_size = (int)round(((double)out_w / (double)cfg->cols) / cw_ratio);
+        if (px_size < 5) px_size = 5;
+        if (px_size > 96) px_size = 96;
+    }
+
+    err = ma_font_build_atlas(cfg, px_size, cps, charset_cnt, &atlas);
+    free(cps);
+    if (err != MA_OK) {
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return err;
+    }
+
+    int cols = out_w / atlas.cell_w;
+    int rows = out_h / atlas.cell_h;
+    if (cols < 4 || rows < 4) {
+        ma_font_atlas_free(&atlas);
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return MA_ERR_ARG;
+    }
+    int grid_w = cols * atlas.cell_w;
+    int grid_h = rows * atlas.cell_h;
+    int pad_x = (out_w - grid_w) / 2;
+    int pad_y = (out_h - grid_h) / 2;
+
+    int pipe_w = (grid_w + 1) & ~1;
+    int pipe_h = (grid_h + 1) & ~1;
+
+    float fx = 0.5f, fy = 0.5f;
+    resolve_video_focus(cfg, &fx, &fy);
+
+    /* Build exact decode scale/crop filter matching fit mode */
+    char vf_in[512];
+    int ax0 = 0, ay0 = 0, ax1 = grid_w, ay1 = grid_h;
+    double src_ar = (double)vp.src_w / (double)vp.src_h;
+    double dst_ar = (double)grid_w / (double)grid_h;
+    if (cfg->fit == MA_FIT_COVER) {
+        int sw, sh;
+        if (src_ar >= dst_ar) {
+            sh = pipe_h;
+            sw = ((int)ceil((double)pipe_h * src_ar) + 1) & ~1;
+            if (sw < pipe_w) sw = pipe_w;
+        } else {
+            sw = pipe_w;
+            sh = ((int)ceil((double)pipe_w / src_ar) + 1) & ~1;
+            if (sh < pipe_h) sh = pipe_h;
+        }
+        int cx = (int)round((double)(sw - pipe_w) * fx);
+        int cy = (int)round((double)(sh - pipe_h) * fy);
+        if (cx < 0) cx = 0;
+        if (cx > sw - pipe_w) cx = sw - pipe_w;
+        if (cy < 0) cy = 0;
+        if (cy > sh - pipe_h) cy = sh - pipe_h;
+        snprintf(vf_in, sizeof(vf_in), "scale=%d:%d:flags=bicubic,crop=%d:%d:%d:%d",
+                 sw, sh, pipe_w, pipe_h, cx, cy);
+    } else if (cfg->fit == MA_FIT_CONTAIN) {
+        double sc = fmin((double)grid_w / (double)vp.src_w, (double)grid_h / (double)vp.src_h);
+        int sw = ((int)round((double)vp.src_w * sc) + 1) & ~1;
+        int sh = ((int)round((double)vp.src_h * sc) + 1) & ~1;
+        if (sw > pipe_w) sw = pipe_w;
+        if (sh > pipe_h) sh = pipe_h;
+        if (sw < 2) sw = 2;
+        if (sh < 2) sh = 2;
+        int px = ((int)round((double)(pipe_w - sw) * fx)) & ~1;
+        int py = ((int)round((double)(pipe_h - sh) * fy)) & ~1;
+        if (px < 0) px = 0;
+        if (px > pipe_w - sw) px = pipe_w - sw;
+        if (py < 0) py = 0;
+        if (py > pipe_h - sh) py = pipe_h - sh;
+        snprintf(vf_in, sizeof(vf_in), "scale=%d:%d:flags=bicubic,pad=%d:%d:%d:%d:color=black",
+                 sw, sh, pipe_w, pipe_h, px, py);
+        ax0 = px; ay0 = py;
+        ax1 = (px + sw < grid_w) ? (px + sw) : grid_w;
+        ay1 = (py + sh < grid_h) ? (py + sh) : grid_h;
+    } else {
+        snprintf(vf_in, sizeof(vf_in), "scale=%d:%d:flags=bicubic", pipe_w, pipe_h);
+    }
+
+    MaWorkerPool *pool = ma_pool_create(cfg->threads);
+    MaVideoState vs;
+    err = ma_video_state_init(&vs, cfg, &atlas, cols, rows, pad_x, pad_y, out_w, out_h,
+                              ma_pool_threads(pool));
+    vs.full_box = (ax0 == 0 && ay0 == 0 && ax1 == grid_w && ay1 == grid_h);
+    vs.temporal_active = (cfg->temporal_stability > 0.02f);
+    if (err != MA_OK || !pool) {
+        ma_video_state_free(&vs);
+        ma_pool_destroy(pool);
+        ma_font_atlas_free(&atlas);
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return (err != MA_OK) ? err : MA_ERR_MEM;
+    }
+
+    size_t in_frame_bytes = (size_t)pipe_w * (size_t)pipe_h * 3 / 2;
+    size_t out_frame_bytes = (size_t)out_w * (size_t)out_h * (vs.out_is_gray ? 1 : 3);
+
+    char dec_err_log[256], enc_err_log[256];
+    snprintf(dec_err_log, sizeof(dec_err_log), "/tmp/monoascii_dec_%d.log", (int)getpid());
+    snprintf(enc_err_log, sizeof(enc_err_log), "/tmp/monoascii_enc_%d.log", (int)getpid());
+
+    int dec_pipe[2] = {-1, -1};
+    int enc_pipe[2] = {-1, -1};
+    if (pipe(dec_pipe) != 0 || pipe(enc_pipe) != 0) {
+        if (dec_pipe[0] >= 0) { close(dec_pipe[0]); close(dec_pipe[1]); }
+        if (enc_pipe[0] >= 0) { close(enc_pipe[0]); close(enc_pipe[1]); }
+        ma_video_state_free(&vs);
+        ma_pool_destroy(pool);
+        ma_font_atlas_free(&atlas);
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return MA_ERR_IO;
+    }
+    enlarge_pipe(dec_pipe[0]);
+    enlarge_pipe(enc_pipe[1]);
+
+    pid_t dec_pid = fork();
+    if (dec_pid == 0) {
+        close(dec_pipe[0]);
+        close(enc_pipe[0]);
+        close(enc_pipe[1]);
+        dup2(dec_pipe[1], STDOUT_FILENO);
+        close(dec_pipe[1]);
+        int ferr = open(dec_err_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (ferr >= 0) { dup2(ferr, STDERR_FILENO); close(ferr); }
+        char *const argv[] = {
+            "ffmpeg", "-hide_banner", "-v", "error",
+            "-i", (char *)in_path,
+            "-vf", vf_in,
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+            NULL
+        };
+        execvp("ffmpeg", argv);
+        _exit(127);
+    }
+
+    char size_str[32], crf_str[16];
+    snprintf(size_str, sizeof(size_str), "%dx%d", out_w, out_h);
+    int crf = (cfg->video_crf >= 0 && cfg->video_crf <= 51) ? cfg->video_crf : 31;
+    snprintf(crf_str, sizeof(crf_str), "%d", crf);
+    const char *vcodec = (cfg->video_codec && cfg->video_codec[0]) ? cfg->video_codec : "libx264";
+    const char *vpreset = (cfg->video_preset && cfg->video_preset[0]) ? cfg->video_preset : "fast";
+    bool is_x264 = (strcmp(vcodec, "libx264") == 0);
+    bool is_x265 = (strcmp(vcodec, "libx265") == 0);
+    bool is_vaapi = (strstr(vcodec, "_vaapi") != NULL);
+
+    MaOutputFormat fmt = cfg->out_format;
+    if (fmt == MA_OUT_AUTO) fmt = ma_infer_format(out_path);
+    bool keep_audio = vp.has_audio && !cfg->no_audio && (fmt != MA_OUT_WEBM);
+
+    pid_t enc_pid = fork();
+    if (enc_pid == 0) {
+        close(dec_pipe[0]);
+        close(dec_pipe[1]);
+        close(enc_pipe[1]);
+        dup2(enc_pipe[0], STDIN_FILENO);
+        close(enc_pipe[0]);
+        int ferr = open(enc_err_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (ferr >= 0) { dup2(ferr, STDERR_FILENO); close(ferr); }
+
+        const char *argv[48];
+        int ac = 0;
+        argv[ac++] = "ffmpeg";
+        argv[ac++] = "-y";
+        argv[ac++] = "-hide_banner";
+        argv[ac++] = "-v";
+        argv[ac++] = "error";
+        if (is_vaapi) {
+            argv[ac++] = "-vaapi_device";
+            argv[ac++] = "/dev/dri/renderD128";
+        }
+        argv[ac++] = "-f";
+        argv[ac++] = "rawvideo";
+        argv[ac++] = "-pix_fmt";
+        argv[ac++] = vs.out_is_gray ? "gray" : "rgb24";
+        argv[ac++] = "-s";
+        argv[ac++] = size_str;
+        argv[ac++] = "-r";
+        argv[ac++] = vp.r_fps;
+        argv[ac++] = "-i";
+        argv[ac++] = "-";
+        if (keep_audio) {
+            argv[ac++] = "-i";
+            argv[ac++] = in_path;
+            argv[ac++] = "-map";
+            argv[ac++] = "0:v:0";
+            argv[ac++] = "-map";
+            argv[ac++] = "1:a:0?";
+            argv[ac++] = "-c:a";
+            argv[ac++] = "copy";
+        } else {
+            argv[ac++] = "-an";
+        }
+
+        if (is_vaapi) {
+            argv[ac++] = "-vf";
+            argv[ac++] = "format=nv12,hwupload";
+            argv[ac++] = "-c:v";
+            argv[ac++] = vcodec;
+            argv[ac++] = "-qp";
+            argv[ac++] = crf_str;
+        } else {
+            argv[ac++] = "-c:v";
+            argv[ac++] = vcodec;
+            if (is_x264 || is_x265) {
+                argv[ac++] = "-preset";
+                argv[ac++] = vpreset;
+                argv[ac++] = "-crf";
+                argv[ac++] = crf_str;
+            }
+            if (is_x264) {
+                argv[ac++] = "-x264-params";
+                argv[ac++] = "deblock=-1,-1:aq-mode=2:bframes=8:ref=3:psy-rd=0.4,0.0";
+            } else if (is_x265) {
+                argv[ac++] = "-tag:v";
+                argv[ac++] = "hvc1";
+            }
+            argv[ac++] = "-pix_fmt";
+            argv[ac++] = "yuv420p";
+        }
+        if (fmt == MA_OUT_MP4 || fmt == MA_OUT_MOV) {
+            argv[ac++] = "-movflags";
+            argv[ac++] = "+faststart";
+        }
+        argv[ac++] = out_path;
+        argv[ac] = NULL;
+        execvp("ffmpeg", (char *const *)argv);
+        _exit(127);
+    }
+
+    close(dec_pipe[1]);
+    close(enc_pipe[0]);
+
+    if (dec_pid < 0 || enc_pid < 0) {
+        close(dec_pipe[0]);
+        close(enc_pipe[1]);
+        if (dec_pid > 0) waitpid(dec_pid, NULL, 0);
+        if (enc_pid > 0) waitpid(enc_pid, NULL, 0);
+        unlink(dec_err_log);
+        unlink(enc_err_log);
+        ma_video_state_free(&vs);
+        ma_pool_destroy(pool);
+        ma_font_atlas_free(&atlas);
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return MA_ERR_IO;
+    }
+
+    AsyncReader ar = { .fd = dec_pipe[0], .frame_bytes = in_frame_bytes };
+    AsyncWriter aw = { .fd = enc_pipe[1], .frame_bytes = out_frame_bytes };
+    ar.buf[0] = malloc(in_frame_bytes);
+    ar.buf[1] = malloc(in_frame_bytes);
+    aw.buf[0] = malloc(out_frame_bytes);
+    aw.buf[1] = malloc(out_frame_bytes);
+    pthread_mutex_init(&ar.mu, NULL);
+    pthread_cond_init(&ar.cv, NULL);
+    pthread_mutex_init(&aw.mu, NULL);
+    pthread_cond_init(&aw.cv, NULL);
+
+    if (!ar.buf[0] || !ar.buf[1] || !aw.buf[0] || !aw.buf[1]) {
+        free(ar.buf[0]); free(ar.buf[1]); free(aw.buf[0]); free(aw.buf[1]);
+        close(dec_pipe[0]); close(enc_pipe[1]);
+        waitpid(dec_pid, NULL, 0); waitpid(enc_pid, NULL, 0);
+        unlink(dec_err_log); unlink(enc_err_log);
+        ma_video_state_free(&vs);
+        ma_pool_destroy(pool);
+        ma_font_atlas_free(&atlas);
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return MA_ERR_MEM;
+    }
+
+    pthread_create(&ar.th, NULL, reader_thread, &ar);
+    pthread_create(&aw.th, NULL, writer_thread, &aw);
+
+    int frames = 0;
+    double sum_wait_dec = 0.0, sum_prep = 0.0, sum_match = 0.0, sum_render = 0.0, sum_wait_enc = 0.0;
+    MaRenderMode rmode = cfg->mode;
+    int rslot = 0, wslot = 0;
+
+    for (;;) {
+        double t0 = ma_now_ms();
+        pthread_mutex_lock(&ar.mu);
+        while (!ar.ready[rslot]) {
+            pthread_cond_wait(&ar.cv, &ar.mu);
+        }
+        bool is_eof = ar.eof[rslot];
+        ssize_t nread = ar.bytes_read[rslot];
+        pthread_mutex_unlock(&ar.mu);
+        double t1 = ma_now_ms();
+        sum_wait_dec += (t1 - t0);
+
+        if (is_eof) {
+            if (nread < 0) err = MA_ERR_IO;
+            break;
+        }
+
+        bool write_alpha = !vs.alpha_initialized || !vs.full_box;
+        ma_yuv420_to_lstar_mt(pool, ar.buf[rslot], pipe_w, pipe_h, grid_w, grid_h,
+                              vp.pc_range, ax0, ay0, ax1, ay1, vs.lum, vs.alpha, write_alpha, &vs);
+        vs.alpha_initialized = true;
+        double tyuv = ma_now_ms();
+        vs.prof_yuv_ms += (tyuv - t1);
+
+        pthread_mutex_lock(&ar.mu);
+        ar.ready[rslot] = false;
+        pthread_cond_signal(&ar.cv);
+        pthread_mutex_unlock(&ar.mu);
+        rslot ^= 1;
+
+        MaWorkField wf = {0};
+        err = ma_preprocess_work(NULL, cfg, grid_w, grid_h, fx, fy, pool, &vs, &wf);
+        double t2 = ma_now_ms();
+        sum_prep += (t2 - t1);
+        if (err != MA_OK) break;
+
+        rmode = wf.resolved_mode;
+        MaGrid grid = {0};
+        err = ma_match_grid_fast(&wf, &atlas, cfg, cols, rows, pad_x, pad_y, out_w, out_h,
+                                 pool, &vs, &grid);
+        double t3 = ma_now_ms();
+        sum_match += (t3 - t2);
+        ma_work_field_free(&wf);
+        if (err != MA_OK) break;
+
+        err = ma_render_video_frame(&grid, &atlas, cfg, pool, &vs);
+        double t4 = ma_now_ms();
+        sum_render += (t4 - t3);
+        if (err != MA_OK) break;
+
+        pthread_mutex_lock(&aw.mu);
+        while (aw.pending[wslot] && !aw.err) {
+            pthread_cond_wait(&aw.cv, &aw.mu);
+        }
+        bool werr = aw.err;
+        pthread_mutex_unlock(&aw.mu);
+        if (werr) {
+            err = MA_ERR_IO;
+            break;
+        }
+
+        memcpy(aw.buf[wslot], vs.out_buf, out_frame_bytes);
+        pthread_mutex_lock(&aw.mu);
+        aw.pending[wslot] = true;
+        pthread_cond_signal(&aw.cv);
+        pthread_mutex_unlock(&aw.mu);
+        double t5 = ma_now_ms();
+        sum_wait_enc += (t5 - t4);
+
+        wslot ^= 1;
+        frames++;
+    }
+
+    pthread_mutex_lock(&ar.mu);
+    ar.stop = true;
+    pthread_cond_broadcast(&ar.cv);
+    pthread_mutex_unlock(&ar.mu);
+    pthread_join(ar.th, NULL);
+    close(dec_pipe[0]);
+
+    pthread_mutex_lock(&aw.mu);
+    aw.stop = true;
+    pthread_cond_broadcast(&aw.cv);
+    pthread_mutex_unlock(&aw.mu);
+    pthread_join(aw.th, NULL);
+    close(enc_pipe[1]);
+
+    bool write_failed = aw.err;
+
+    pthread_mutex_destroy(&ar.mu);
+    pthread_cond_destroy(&ar.cv);
+    pthread_mutex_destroy(&aw.mu);
+    pthread_cond_destroy(&aw.cv);
+    free(ar.buf[0]); free(ar.buf[1]);
+    free(aw.buf[0]); free(aw.buf[1]);
+
+    int dec_st = 0, enc_st = 0;
+    waitpid(dec_pid, &dec_st, 0);
+    waitpid(enc_pid, &enc_st, 0);
+
+    if (write_failed || !WIFEXITED(enc_st) || WEXITSTATUS(enc_st) != 0) {
+        print_log_tail(enc_err_log, "ffmpeg encode");
+        if (err == MA_OK) err = MA_ERR_IO;
+    }
+    if (!WIFEXITED(dec_st) || WEXITSTATUS(dec_st) != 0) {
+        print_log_tail(dec_err_log, "ffmpeg decode");
+        if (err == MA_OK) err = MA_ERR_IO;
+    }
+    if (frames == 0 && err == MA_OK) err = MA_ERR_FORMAT;
+
+    unlink(dec_err_log);
+    unlink(enc_err_log);
+
+    double total_ms = ma_now_ms() - t_start;
+    const char *prof_env = getenv("MA_PROFILE");
+    if (prof_env && prof_env[0] == '1' && frames > 0) {
+        double bd_pct = vs.prof_blk_total ? (100.0 * (double)vs.prof_blk_dirty / (double)vs.prof_blk_total) : 100.0;
+        fprintf(stderr,
+                "PROFILE prep/f: yuv=%.2fms hist=%.2fms lut=%.2fms clahe=%.2fms blur=%.2fms scharr=%.2fms (match=%.2fms rend=%.2fms) blk_dirty=%.1f%% resets=%llu\n",
+                vs.prof_yuv_ms / frames, vs.prof_hist_ms / frames, vs.prof_lut_ms / frames,
+                vs.prof_clahe_ms / frames, vs.prof_blur_ms / frames, vs.prof_scharr_ms / frames,
+                sum_match / frames, sum_render / frames, bd_pct,
+                (unsigned long long)vs.prof_full_resets);
+    }
+    if (stats) {
+        struct stat st_in = {0}, st_out = {0};
+        stat(in_path, &st_in);
+        stat(out_path, &st_out);
+        stats->src_w = vp.src_w;
+        stats->src_h = vp.src_h;
+        stats->out_w = out_w;
+        stats->out_h = out_h;
+        stats->cols = cols;
+        stats->rows = rows;
+        stats->cell_w = atlas.cell_w;
+        stats->cell_h = atlas.cell_h;
+        stats->resolved_mode = rmode;
+        stats->decode_ms = sum_wait_dec;
+        stats->prep_ms = sum_prep;
+        stats->match_ms = sum_match;
+        stats->render_ms = sum_render;
+        stats->encode_ms = sum_wait_enc;
+        stats->total_ms = total_ms;
+        stats->frames = frames;
+        stats->fps = vp.fps;
+        stats->src_bytes = (uint64_t)st_in.st_size;
+        stats->out_bytes = (uint64_t)st_out.st_size;
+        stats->skipped_cells = vs.skipped_cells;
+        stats->total_cells = vs.total_cells_seen;
+    }
+
+    ma_video_state_free(&vs);
+    ma_pool_destroy(pool);
+    ma_font_atlas_free(&atlas);
+    sigaction(SIGPIPE, &old_sa, NULL);
+    return err;
+}
