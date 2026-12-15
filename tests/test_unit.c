@@ -398,6 +398,63 @@ static void test_auto_tone_hybrid_and_pure_mode(void) {
     unlink(out_txt);
 }
 
+static void test_light_backdrop_vs_bright_photo_auto(void) {
+    char p_gray[256], p_photo[256], p_out[256];
+    make_tmp_path(p_gray, sizeof(p_gray), "gray_backdrop.png");
+    make_tmp_path(p_photo, sizeof(p_photo), "bright_photo.png");
+    make_tmp_path(p_out, sizeof(p_out), "light_test_out.png");
+
+    const int W = 320, H = 200;
+    MaImage img = {0};
+    img.width = W; img.height = H;
+    img.rgba = malloc((size_t)W * H * 4);
+    assert(img.rgba != NULL);
+
+    /* 1. Uniform light-gray backdrop (L* ~ 0.80, pixel 200) with dark silhouette at bottom center */
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            uint8_t v = 200;
+            if (y > 90 && abs(x - W / 2) < 42) v = 18;
+            uint8_t *p = img.rgba + ((size_t)y * W + x) * 4;
+            p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
+        }
+    }
+    assert(ma_image_save_png(p_gray, &img) == MA_OK);
+
+    MaConfig cfg;
+    ma_config_default(&cfg);
+    cfg.width = W;
+    cfg.height = H;
+    cfg.font_size = 10;
+    MaStats st = {0};
+    assert(ma_process_file(p_gray, p_out, &cfg, &st) == MA_OK);
+    assert(st.resolved_mode == MA_MODE_INK);
+    MaImage out_im = {0};
+    assert(ma_image_load(p_out, W, H, &out_im) == MA_OK);
+    /* Top-left light-gray sky must stay obsidian bg, NOT whitewashed characters */
+    assert(out_im.rgba[0] == cfg.bg[0]);
+    ma_image_free(&out_im);
+
+    /* 2. Continuous bright-sky landscape gradient (0.95 sky -> 0.45 mid -> 0.12 ground) must stay HYBRID */
+    for (int y = 0; y < H; y++) {
+        float t = (float)y / (float)(H - 1);
+        uint8_t v = (uint8_t)(242.0f * (1.0f - t) + 30.0f * t);
+        for (int x = 0; x < W; x++) {
+            uint8_t *p = img.rgba + ((size_t)y * W + x) * 4;
+            p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
+        }
+    }
+    assert(ma_image_save_png(p_photo, &img) == MA_OK);
+    ma_image_free(&img);
+
+    assert(ma_process_file(p_photo, p_out, &cfg, &st) == MA_OK);
+    assert(st.resolved_mode == MA_MODE_HYBRID);
+
+    unlink(p_gray);
+    unlink(p_photo);
+    unlink(p_out);
+}
+
 int main(void) {
     printf("Running monoascii unit tests...\n");
     RUN_TEST(test_config_and_themes);
@@ -407,6 +464,7 @@ int main(void) {
     RUN_TEST(test_synthetic_edge_matching);
     RUN_TEST(test_auto_ink_and_alpha_and_exports);
     RUN_TEST(test_auto_tone_hybrid_and_pure_mode);
+    RUN_TEST(test_light_backdrop_vs_bright_photo_auto);
     printf("All %d unit tests passed.\n", g_pass);
     return 0;
 }

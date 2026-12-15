@@ -407,16 +407,31 @@ static void apply_clahe(const float *lum, const float *alpha, int w, int h,
     }
 }
 
+static uint32_t hist_percentile_bin(const uint32_t hist[256], uint32_t total, float q) {
+    if (total == 0) return 128;
+    uint32_t target = (uint32_t)(q * (float)total);
+    if (target == 0) target = 1;
+    uint32_t acc = 0;
+    for (uint32_t i = 0; i < 256; i++) {
+        acc += hist[i];
+        if (acc >= target) return i;
+    }
+    return 255;
+}
+
 static bool detect_light_paper(const float *lum, const float *alpha, int w, int h,
                                float *out_paper_l) {
     uint32_t hist[256] = {0};
     uint32_t border_hist[256] = {0};
-    uint32_t total = 0, border_total = 0;
+    uint32_t top_hist[256] = {0};
+    uint32_t total = 0, border_total = 0, top_total = 0;
     int bw = (w / 12 > 4) ? w / 12 : 4;
     int bh = (h / 12 > 4) ? h / 12 : 4;
 
     for (int y = 0; y < h; y++) {
-        bool is_by = (y < bh || y >= h - bh);
+        bool is_top = (y < bh);
+        bool is_by = is_top || (y >= h - bh);
+        bool upper_half = (y < h / 2);
         for (int x = 0; x < w; x++) {
             size_t idx = (size_t)y * w + x;
             if (alpha[idx] < 0.5f) continue;
@@ -425,9 +440,14 @@ static bool detect_light_paper(const float *lum, const float *alpha, int w, int 
             if (b > 255) b = 255;
             hist[b]++;
             total++;
-            if (is_by || x < bw || x >= w - bw) {
+            bool is_bx = (x < bw || x >= w - bw);
+            if (is_by || is_bx) {
                 border_hist[b]++;
                 border_total++;
+            }
+            if (is_top || (upper_half && is_bx)) {
+                top_hist[b]++;
+                top_total++;
             }
         }
     }
@@ -437,33 +457,50 @@ static bool detect_light_paper(const float *lum, const float *alpha, int w, int 
         return false;
     }
 
-    /* Find border median & global bright/mid/dark fractions */
-    float border_med = 0.5f;
-    if (border_total > 0) {
-        uint32_t acc = 0;
-        for (int i = 0; i < 256; i++) {
-            acc += border_hist[i];
-            if (acc >= border_total / 2) {
-                border_med = (float)i / 255.0f;
-                break;
-            }
-        }
-    }
+    const uint32_t *ref_h = (top_total >= 16) ? top_hist : ((border_total > 0) ? border_hist : hist);
+    uint32_t ref_tot = (top_total >= 16) ? top_total : ((border_total > 0) ? border_total : total);
+    uint32_t t25_b = hist_percentile_bin(ref_h, ref_tot, 0.25f);
+    uint32_t t50_b = hist_percentile_bin(ref_h, ref_tot, 0.50f);
+    uint32_t t75_b = hist_percentile_bin(ref_h, ref_tot, 0.75f);
+    float b50 = (border_total > 0) ? ((float)hist_percentile_bin(border_hist, border_total, 0.50f) / 255.0f) : 0.5f;
 
-    uint32_t bright = 0, dark = 0, mid = 0;
+    float t25 = (float)t25_b / 255.0f;
+    float t50 = (float)t50_b / 255.0f;
+    float t75 = (float)t75_b / 255.0f;
+    float p02 = (float)hist_percentile_bin(hist, total, 0.02f) / 255.0f;
+
+    uint32_t near_cnt = 0, dark_cnt = 0, mid_cnt = 0;
+    uint32_t bright_legacy = 0, dark_legacy = 0, mid_legacy = 0;
+    int near_lo = (int)t50_b - 31;
+    int near_hi = (int)t50_b + 31;
     for (int i = 0; i < 256; i++) {
-        if (i >= 210) bright += hist[i];      /* L* >= 0.82 */
-        else if (i <= 70) dark += hist[i];    /* L* <= 0.27 */
-        else mid += hist[i];
+        if (i >= near_lo && i <= near_hi) near_cnt += hist[i];
+        if (i <= 89) dark_cnt += hist[i];
+        else if (i < near_lo && i > 76) mid_cnt += hist[i];
+
+        if (i >= 210) bright_legacy += hist[i];
+        else if (i <= 70) dark_legacy += hist[i];
+        else mid_legacy += hist[i];
     }
 
-    float f_bright = (float)bright / total;
-    float f_dark = (float)dark / total;
-    float f_mid = (float)mid / total;
-    *out_paper_l = border_med;
+    float near_paper = (float)near_cnt / (float)total;
+    float f_dark = (float)dark_cnt / (float)total;
+    float f_mid = (float)mid_cnt / (float)total;
+    float f_bright_leg = (float)bright_legacy / (float)total;
+    float f_dark_leg = (float)dark_legacy / (float)total;
+    float f_mid_leg = (float)mid_legacy / (float)total;
 
-    /* White/light paper illustration: bright dominant border, >55% near-white, crisp dark ink, low midtone fraction */
-    return (border_med > 0.84f && f_bright > 0.55f && f_dark > 0.004f && f_mid < 0.30f);
+    *out_paper_l = t50;
+
+    /* Uniform bright-paper / light-backdrop art (white paper, off-white, or clean light-gray sky) */
+    bool uniform_light_paper =
+        (t50 >= 0.76f && (t75 - t25) <= 0.085f && near_paper >= 0.48f &&
+         f_mid <= 0.32f && (f_dark > 0.003f || (t50 - p02) > 0.22f));
+
+    bool legacy_light_paper =
+        (b50 > 0.84f && f_bright_leg > 0.55f && f_dark_leg > 0.004f && f_mid_leg < 0.32f);
+
+    return uniform_light_paper || legacy_light_paper;
 }
 
 MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
@@ -664,29 +701,50 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
     bool light_theme = (fg_l < bg_l);
 
     if (rmode == MA_MODE_INK) {
-        /* Measure paper brightness after contrast adjustment in border */
-        double sum_b = 0.0;
-        size_t cnt_b = 0;
+        /* Measure paper brightness via upper/side border median (immune to dark foreground at bottom) */
+        uint32_t b_hist[256] = {0};
+        uint32_t cnt_b = 0;
         int bw = (grid_w / 14 > 2) ? grid_w / 14 : 2;
         int bh = (grid_h / 14 > 2) ? grid_h / 14 : 2;
         for (int y = 0; y < grid_h; y++) {
-            bool by = (y < bh || y >= grid_h - bh);
+            bool is_top = (y < bh);
+            bool upper_half = (y < grid_h / 2);
             for (int x = 0; x < grid_w; x++) {
-                if (!by && x >= bw && x < grid_w - bw) continue;
+                bool is_side = (x < bw || x >= grid_w - bw);
+                if (!is_top && !(upper_half && is_side)) continue;
                 size_t idx = (size_t)y * grid_w + x;
                 if (alpha[idx] < 0.5f) continue;
-                sum_b += work_a[idx];
+                int b = (int)(work_a[idx] * 255.0f + 0.5f);
+                if (b < 0) b = 0;
+                if (b > 255) b = 255;
+                b_hist[b]++;
                 cnt_b++;
             }
         }
-        float ref_paper = (cnt_b > 0) ? (float)(sum_b / cnt_b) : paper_l;
+        float ref_paper = (cnt_b > 0)
+            ? ((float)hist_percentile_bin(b_hist, cnt_b, 0.50f) / 255.0f)
+            : paper_l;
         bool dark_paper = (ref_paper < 0.40f);
+
+        uint32_t c_hist[256] = {0};
+        uint32_t c_cnt = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (alpha[i] < 0.5f) continue;
+            int b = (int)(work_c[i] * 255.0f + 0.5f);
+            if (b < 0) b = 0;
+            if (b > 255) b = 255;
+            c_hist[b]++;
+            c_cnt++;
+        }
+        float p01_c = (c_cnt > 0) ? ((float)hist_percentile_bin(c_hist, c_cnt, 0.01f) / 255.0f) : 0.0f;
+        float light_span = fmaxf(0.32f, ref_paper - fminf(p01_c, ref_paper * 0.65f));
+        float dark_span = fmaxf(0.20f, 1.0f - ref_paper);
 
         for (size_t i = 0; i < n; i++) {
             float raw_ink = dark_paper
-                ? clampf((work_c[i] - ref_paper) / fmaxf(0.20f, 1.0f - ref_paper), 0.0f, 1.0f)
-                : clampf((ref_paper - work_c[i]) / fmaxf(0.20f, ref_paper), 0.0f, 1.0f);
-            if (raw_ink < 0.04f) raw_ink = 0.0f;
+                ? clampf((work_c[i] - ref_paper) / dark_span, 0.0f, 1.0f)
+                : clampf((ref_paper - work_c[i]) / light_span, 0.0f, 1.0f);
+            if (raw_ink < 0.028f) raw_ink = 0.0f;
             float e = grad_mag[i];
             float v = clampf(fmaxf(raw_ink, e * 0.85f), 0.0f, 1.0f);
             if (cfg->invert) v = 1.0f - v;
@@ -747,6 +805,7 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
     out->grid_h = grid_h;
     out->resolved_mode = rmode;
     out->source_is_light_paper = is_light_paper;
+    out->light_theme = light_theme;
     return MA_OK;
 }
 

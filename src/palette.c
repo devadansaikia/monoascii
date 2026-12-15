@@ -212,7 +212,7 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
         cfg->charset = MA_CHARSET_STANDARD;
         cfg->font_size = 9;
         cfg->line_height = 0.90f;
-        cfg->contrast = 1.12f;
+        cfg->contrast = 1.18f;
         cfg->clahe = 0.20f;
         cfg->dither = 0.26f;
         cfg->grain = 0.03f;

@@ -382,15 +382,19 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
             if (!pure_binary) {
                 float fl = clampf(cfg->tone_floor, 0.0f, 1.0f);
-                float flat_cap = 0.86f;
+                float flat_cap = wf->light_theme ? 1.00f : 0.86f;
+                float op_pow = wf->light_theme ? 0.44f : 0.58f;
                 float base_op = (t_cell > 0.005f)
-                    ? clampf(fl + (flat_cap - fl) * powf(t_cell, 0.58f), 0.0f, 1.0f)
+                    ? clampf(fl + (flat_cap - fl) * powf(t_cell, op_pow), 0.0f, 1.0f)
                     : 0.0f;
                 float edge_lift = base_op + edge_gate * cfg->edge_boost * 0.36f;
                 float strong_edge = edge_gate * (0.28f + 0.44f * cfg->edge_boost) * clampf(0.35f + t_cell * 1.15f, 0.0f, 1.0f);
                 fg_t = clampf(fmaxf(base_op, fmaxf(edge_lift, strong_edge)), 0.08f, 1.0f);
 
-                float b_base = clampf(0.08f + 0.80f * powf(t_match, 0.82f), 0.0f, 0.88f);
+                float b_lo = wf->light_theme ? 0.12f : 0.08f;
+                float b_hi = wf->light_theme ? 1.00f : 0.88f;
+                float b_pow = wf->light_theme ? 0.72f : 0.82f;
+                float b_base = clampf(b_lo + (b_hi - b_lo) * powf(t_match, b_pow), 0.0f, b_hi);
                 float b_raw = clampf(t_match / fg_t, 0.0f, 1.0f);
                 b_target = lerpf(b_base, b_raw, edge_gate * 0.70f);
 

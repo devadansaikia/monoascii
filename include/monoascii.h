@@ -161,6 +161,7 @@ typedef struct {
     int grid_h;
     MaRenderMode resolved_mode;
     bool source_is_light_paper;
+    bool light_theme;
 } MaWorkField;
 
 typedef struct {
