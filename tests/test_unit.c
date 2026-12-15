@@ -304,10 +304,11 @@ static void test_auto_ink_and_alpha_and_exports(void) {
     unlink(out_svg);
 }
 
-static void test_auto_tone_and_pure_mode(void) {
-    char in_png[256], out_png[256], out_txt[256];
+static void test_auto_tone_hybrid_and_pure_mode(void) {
+    char in_png[256], out_png[256], out_pure[256], out_txt[256];
     make_tmp_path(in_png, sizeof(in_png), "autotone_src.png");
-    make_tmp_path(out_png, sizeof(out_png), "autotone_out.png");
+    make_tmp_path(out_png, sizeof(out_png), "autotone_hybrid.png");
+    make_tmp_path(out_pure, sizeof(out_pure), "autotone_pure.png");
     make_tmp_path(out_txt, sizeof(out_txt), "autotone_out.txt");
 
     const int W = 320, H = 200;
@@ -317,13 +318,15 @@ static void test_auto_tone_and_pure_mode(void) {
     assert(src.rgba != NULL);
     for (int y = 0; y < H; y++) {
         for (int x = 0; x < W; x++) {
-            uint8_t v = 6; /* genuine deep void at bottom */
-            if (y < H / 2) {
+            uint8_t v = 4; /* genuine near-black void at bottom left */
+            if (y >= H / 2 && x >= W / 2) {
+                v = 36; /* subtle dark-mid shadow tint that must remain visible */
+            } else if (y < H / 2) {
                 float grad = 95.0f + 50.0f * ((float)x / (float)W);
                 v = (uint8_t)grad;
             }
             float d = hypotf((float)(x - W / 2), (float)(y - H / 2));
-            if (d < 36.0f) v = 210;
+            if (d < 36.0f) v = 215;
             uint8_t *p = src.rgba + ((size_t)y * W + x) * 4;
             p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
         }
@@ -339,39 +342,59 @@ static void test_auto_tone_and_pure_mode(void) {
     cfg.height = 200;
     cfg.font_size = 10;
 
+    /* 1. Default AUTO resolves to variable-opacity HYBRID on dark grounds */
     MaStats st = {0};
     assert(ma_process_file(in_png, out_png, &cfg, &st) == MA_OK);
-    assert(st.resolved_mode == MA_MODE_PURE);
+    assert(st.resolved_mode == MA_MODE_HYBRID);
 
     MaImage out_img = {0};
     assert(ma_image_load(out_png, 320, 200, &out_img) == MA_OK);
-    /* Bottom void stays exact background without lifted noise dots */
+    /* Bottom-left true black void stays exact bg */
     size_t void_px = ((size_t)(H - 8) * W + 16) * 4;
     assert(out_img.rgba[void_px] == cfg.bg[0]);
-    /* Pure mode renders crisp binary full-opacity foreground ink even in dim midtones */
+    /* Bottom-right subtle dark shade retains low-opacity tinted glyphs (not void & not 100% white) */
+    uint8_t max_dark_r = 0;
+    for (int y = H / 2 + 25; y < H - 15; y++) {
+        for (int x = W / 2 + 25; x < W - 15; x++) {
+            uint8_t r = out_img.rgba[((size_t)y * W + x) * 4];
+            if (r > max_dark_r) max_dark_r = r;
+        }
+    }
+    assert(max_dark_r > cfg.bg[0] + 15 && max_dark_r < cfg.fg[0] - 40);
+    ma_image_free(&out_img);
+
+    /* 2. Explicit MA_MODE_PURE renders crisp full-opacity ink even in dim midtones */
+    cfg.mode = MA_MODE_PURE;
+    assert(ma_process_file(in_png, out_pure, &cfg, &st) == MA_OK);
+    assert(st.resolved_mode == MA_MODE_PURE);
+
+    MaImage pure_img = {0};
+    assert(ma_image_load(out_pure, 320, 200, &pure_img) == MA_OK);
     uint8_t max_center_r = 0, max_dim_r = 0;
     for (int y = H / 2 - 15; y < H / 2 + 15; y++) {
         for (int x = W / 2 - 15; x < W / 2 + 15; x++) {
-            uint8_t r = out_img.rgba[((size_t)y * W + x) * 4];
+            uint8_t r = pure_img.rgba[((size_t)y * W + x) * 4];
             if (r > max_center_r) max_center_r = r;
         }
     }
     for (int y = 20; y < 70; y++) {
         for (int x = 20; x < 90; x++) {
-            uint8_t r = out_img.rgba[((size_t)y * W + x) * 4];
+            uint8_t r = pure_img.rgba[((size_t)y * W + x) * 4];
             if (r > max_dim_r) max_dim_r = r;
         }
     }
     assert(max_center_r >= 170);
     assert(max_dim_r >= 170);
-    ma_image_free(&out_img);
+    ma_image_free(&pure_img);
 
+    cfg.mode = MA_MODE_AUTO;
     cfg.auto_tone = false;
     assert(ma_process_file(in_png, out_txt, &cfg, &st) == MA_OK);
-    assert(st.resolved_mode == MA_MODE_PURE);
+    assert(st.resolved_mode == MA_MODE_HYBRID);
 
     unlink(in_png);
     unlink(out_png);
+    unlink(out_pure);
     unlink(out_txt);
 }
 
@@ -383,7 +406,7 @@ int main(void) {
     RUN_TEST(test_image_roundtrips_and_errors);
     RUN_TEST(test_synthetic_edge_matching);
     RUN_TEST(test_auto_ink_and_alpha_and_exports);
-    RUN_TEST(test_auto_tone_and_pure_mode);
+    RUN_TEST(test_auto_tone_hybrid_and_pure_mode);
     printf("All %d unit tests passed.\n", g_pass);
     return 0;
 }

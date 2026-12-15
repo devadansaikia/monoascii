@@ -501,7 +501,7 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
     bool is_light_paper = detect_light_paper(lum, alpha, grid_w, grid_h, &paper_l);
     MaRenderMode rmode = cfg->mode;
     if (rmode == MA_MODE_AUTO) {
-        rmode = is_light_paper ? MA_MODE_INK : MA_MODE_PURE;
+        rmode = is_light_paper ? MA_MODE_INK : MA_MODE_HYBRID;
     }
 
     /* Compute histogram & percentiles for scene-adaptive autoTone calibration */
@@ -540,10 +540,12 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
     float dark_frac = (op_cnt > 0) ? (float)dark_cnt / (float)op_cnt : 0.0f;
     float bright_frac = (op_cnt > 0) ? (float)bright_cnt / (float)op_cnt : 0.0f;
 
-    /* Protect genuine deep black voids while expanding hazy lifted blacks cleanly */
-    float lo_anchor = (p05 < 0.04f || dark_frac > 0.28f) ? 0.0f : fmaxf(0.0f, p01 - 0.025f);
+    /* Protect genuine deep black voids & moody low-key artwork while lifting washed blacks */
+    float lo_anchor = (p05 < 0.04f || dark_frac > 0.22f || p50 < 0.32f)
+        ? 0.0f
+        : fminf(0.05f, fmaxf(0.0f, p01 - 0.03f));
     float hi_anchor = (p99 - lo_anchor > 0.14f && p99 < 0.94f)
-        ? lerpf(1.0f, fmaxf(p99, 0.45f), 0.62f)
+        ? lerpf(1.0f, fmaxf(p99, 0.38f), 0.65f)
         : 1.0f;
     float span = hi_anchor - lo_anchor;
     float stretch_blend = (rmode == MA_MODE_INK) ? 0.22f : (cfg->auto_tone ? 0.60f : 0.45f);
@@ -564,35 +566,42 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
     float auto_contrast = 1.0f, auto_gamma = 1.0f, auto_brightness = 0.0f;
     if (cfg->auto_tone && op_cnt > 64 && rmode != MA_MODE_INK) {
         float dyn90 = p95 - p05;
-        /* Narrow/misty dynamic range: expand tonal separation smoothly */
-        if (dyn90 > 0.12f && dyn90 < 0.56f) {
-            auto_contrast *= clampf(0.64f / dyn90, 1.0f, 1.34f);
+        /* Narrow/misty dynamic range: expand tonal separation cleanly */
+        if (dyn90 > 0.10f && dyn90 < 0.56f) {
+            auto_contrast *= clampf(0.62f / dyn90, 1.0f, 1.32f);
         }
-        if (p50 < 0.28f && p95 > 0.36f && dark_frac < 0.78f) {
-            /* Moody/low-key atmospheric scenes: lift midtones clearly while black_floor protects void */
-            float t = clampf((p50 - 0.10f) / 0.18f, 0.0f, 1.0f);
-            auto_gamma *= lerpf(0.76f, 0.94f, t);
-        } else if (dark_frac >= 0.78f && p95 < 0.40f) {
-            /* Sparse space / silhouette scenes on mostly black: boost bright details slightly, guard void */
-            auto_contrast *= 1.12f;
-            auto_gamma *= 0.94f;
-        } else if (p50 > 0.56f && p75 > 0.70f && !is_light_paper) {
-            /* Bright high-key daytime scenes on dark ground: prevent blown @/@ walls in sky/snow */
-            float hk = clampf((p50 - 0.56f) / 0.24f, 0.0f, 1.0f);
-            auto_gamma *= lerpf(1.06f, 1.24f, hk);
+        if (dyn90 > 0.07f && p50 < 0.34f && !is_light_paper) {
+            if (p05 < 0.015f && p50 < 0.05f) {
+                /* Minimalist true-black silhouettes / space scenes: preserve #000 void, gently lift dim terrain */
+                auto_gamma *= 0.88f;
+            } else {
+                /* Rich dark/moody scenes (mist, waves, night streets): reveal subtle shades above true black */
+                float t = clampf((p50 - 0.07f) / 0.27f, 0.0f, 1.0f);
+                auto_gamma *= lerpf(0.72f, 0.94f, t);
+            }
+        } else if (p50 > 0.54f && p75 > 0.68f && !is_light_paper) {
+            /* Bright high-key daytime scenes on dark ground: keep clouds/snow below saturation so detail pops */
+            float hk = clampf((p50 - 0.54f) / 0.24f, 0.0f, 1.0f);
+            auto_gamma *= lerpf(1.10f, 1.30f, hk);
             auto_brightness -= 0.03f * hk;
         }
         (void)bright_frac;
     }
 
-    /* Contrast / brightness / gamma (preserve deep black floor when auto_tone lifts shadows) */
+    /* Shadow-preserving adaptive-pivot contrast / brightness / gamma */
     float eff_contrast = clampf(cfg->contrast * auto_contrast, 0.40f, 2.50f);
     float eff_brightness = clampf(cfg->brightness + auto_brightness, -0.50f, 0.50f);
     float bf_guard = clampf(cfg->black_floor, 0.0f, 0.45f);
-    float toe_lo = bf_guard * 0.85f;
-    float toe_hi = fmaxf(bf_guard * 2.40f, 0.24f);
+    float toe_lo = bf_guard * 0.70f;
+    float toe_hi = fmaxf(bf_guard * 2.20f, 0.10f);
+    float c_piv = cfg->auto_tone
+        ? clampf(lerpf(0.20f, 0.50f, smooth01(p50, 0.12f, 0.55f)), 0.18f, 0.50f)
+        : 0.50f;
     for (size_t i = 0; i < n; i++) {
-        float v = (work_b[i] - 0.5f) * eff_contrast + 0.5f + eff_brightness;
+        float vb = work_b[i];
+        float w_con = (eff_contrast > 1.0f && vb > 0.001f) ? smooth01(vb, 0.035f, 0.16f) : 1.0f;
+        float c_loc = lerpf(1.0f, eff_contrast, w_con);
+        float v = (vb - c_piv) * c_loc + c_piv + eff_brightness;
         v = clampf(v, 0.0f, 1.0f);
         float w_auto = (auto_gamma < 1.0f && bf_guard > 0.005f)
             ? smooth01(v, toe_lo, toe_hi)

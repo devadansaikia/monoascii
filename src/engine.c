@@ -291,7 +291,7 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
     const MaGlyph *glyphs = atlas->glyphs;
     int ng = atlas->count;
     int calm_idx[256];
-    int n_calm = pure_binary ? build_calm_ramp(glyphs, ng, calm_idx, 256) : 0;
+    int n_calm = !tonal_only ? build_calm_ramp(glyphs, ng, calm_idx, 256) : 0;
 
     for (int gy = 0; gy < rows; gy++) {
         memset(err_next, 0, (size_t)cols * sizeof(float));
@@ -315,11 +315,11 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
             }
 
             float edge_gate = clampf((f->edge_str - 0.08f) * 1.45f, 0.0f, 1.0f);
-            float black_gate = pure_binary ? fmaxf(0.022f, cfg->black_floor * 0.30f) : 0.025f;
+            float black_gate = pure_binary ? fmaxf(0.022f, cfg->black_floor * 0.30f) : fmaxf(0.012f, cfg->black_floor * 0.32f);
             float t_cell = clampf(f->t_raw + err_curr[gx], 0.0f, 1.0f);
 
-            /* Preserve pure darks/blacks cleanly BEFORE & AFTER dither without spilling void dots */
-            if ((f->t_raw < black_gate || t_cell < 0.020f) && edge_gate < 0.22f) {
+            /* Preserve only genuine near-black voids cleanly while keeping subtle dark tints intact */
+            if ((f->t_raw < black_gate || t_cell < black_gate * 0.85f) && edge_gate < 0.22f) {
                 out_cell->glyph_idx = 0;
                 out_cell->codepoint = glyphs[0].codepoint;
                 out_cell->intensity = 0;
@@ -349,19 +349,28 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
             float smooth_mask = clampf(1.0f - detail_gate * 1.15f, 0.0f, 1.0f);
             float smooth_dither = clampf(fmaxf(cfg->dither * 1.85f, (cfg->dither > 0.05f ? 0.72f : 0.0f)), 0.0f, 1.0f);
             float t_match = clampf(t_cell + (ign_raw - 0.5f) * 0.045f * cfg->dither * smooth_mask, 0.0f, 1.0f);
-            if (pure_binary && !structured && n_calm >= 2) {
+            if (!structured && !tonal_only && n_calm >= 2) {
+                float d_ref = pure_binary ? t_cell : clampf(0.08f + 0.80f * powf(t_cell, 0.82f), 0.0f, 1.0f);
                 int pos = 0;
-                while (pos < n_calm && glyphs[calm_idx[pos]].pure_density < t_cell) pos++;
+                while (pos < n_calm) {
+                    float gd = pure_binary ? glyphs[calm_idx[pos]].pure_density : glyphs[calm_idx[pos]].density;
+                    if (gd >= d_ref) break;
+                    pos++;
+                }
                 int k_lo = (pos > 0) ? (pos - 1) : 0;
                 int k_hi = (pos < n_calm) ? pos : (n_calm - 1);
-                float d_lo = glyphs[calm_idx[k_lo]].pure_density;
-                float d_hi = glyphs[calm_idx[k_hi]].pure_density;
-                float d_prev = (k_lo > 0) ? glyphs[calm_idx[k_lo - 1]].pure_density : d_lo;
-                float d_next = (k_hi + 1 < n_calm) ? glyphs[calm_idx[k_hi + 1]].pure_density : d_hi;
+                float d_lo = pure_binary ? glyphs[calm_idx[k_lo]].pure_density : glyphs[calm_idx[k_lo]].density;
+                float d_hi = pure_binary ? glyphs[calm_idx[k_hi]].pure_density : glyphs[calm_idx[k_hi]].density;
+                float d_prev = (k_lo > 0)
+                    ? (pure_binary ? glyphs[calm_idx[k_lo - 1]].pure_density : glyphs[calm_idx[k_lo - 1]].density)
+                    : d_lo;
+                float d_next = (k_hi + 1 < n_calm)
+                    ? (pure_binary ? glyphs[calm_idx[k_hi + 1]].pure_density : glyphs[calm_idx[k_hi + 1]].density)
+                    : d_hi;
                 float wide_span = 0.5f * (d_next - d_prev);
                 float j_width = clampf(1.40f * fmaxf(d_hi - d_lo, wide_span), 0.12f, 0.28f);
                 if (k_lo == 0) {
-                    j_width = fminf(j_width, fmaxf(0.035f, 1.6f * t_cell));
+                    j_width = fminf(j_width, fmaxf(0.035f, 1.6f * d_ref));
                 }
                 float u_noise = 0.72f * ign_raw + 0.28f * r2;
                 t_match = clampf(t_cell + (u_noise - 0.5f) * j_width * smooth_dither, 0.0f, 1.0f);
@@ -373,24 +382,35 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
 
             if (!pure_binary) {
                 float fl = clampf(cfg->tone_floor, 0.0f, 1.0f);
+                float flat_cap = 0.86f;
                 float base_op = (t_cell > 0.005f)
-                    ? clampf(fl + (1.0f - fl) * powf(t_cell, 0.62f), 0.0f, 1.0f)
+                    ? clampf(fl + (flat_cap - fl) * powf(t_cell, 0.58f), 0.0f, 1.0f)
                     : 0.0f;
-                float edge_op = clampf(edge_gate * (0.45f + 0.55f * cfg->edge_boost), 0.0f, 1.0f);
-                fg_t = clampf(fmaxf(base_op, edge_op), 0.08f, 1.0f);
-                b_target = clampf(t_match / fg_t, 0.0f, 1.0f);
+                float edge_lift = base_op + edge_gate * cfg->edge_boost * 0.36f;
+                float strong_edge = edge_gate * (0.28f + 0.44f * cfg->edge_boost) * clampf(0.35f + t_cell * 1.15f, 0.0f, 1.0f);
+                fg_t = clampf(fmaxf(base_op, fmaxf(edge_lift, strong_edge)), 0.08f, 1.0f);
 
-                /* Scale enhanced 12D spatial vector into glyph ink domain [0..1] */
+                float b_base = clampf(0.08f + 0.80f * powf(t_match, 0.82f), 0.0f, 0.88f);
+                float b_raw = clampf(t_match / fg_t, 0.0f, 1.0f);
+                b_target = lerpf(b_base, b_raw, edge_gate * 0.70f);
+
+                /* Scale enhanced 12D spatial vector with local relief extraction inside bright fills */
                 float s_peak = 0.0f;
+                float s_min = f->shape_enh[0];
                 for (int z = 0; z < 12; z++) {
                     if (f->shape_enh[z] > s_peak) s_peak = f->shape_enh[z];
+                    if (f->shape_enh[z] < s_min) s_min = f->shape_enh[z];
                 }
                 float edge_norm_den = fmaxf(0.28f, s_peak);
-                float edge_blend = 0.55f * edge_gate * ef;
+                float rel_den = fmaxf(0.22f, s_peak - s_min * 0.70f);
+                float edge_blend = 0.60f * edge_gate * ef;
+                float rel_blend = 0.70f * clampf(edge_gate + f->shape_gate * 0.50f, 0.0f, 1.0f);
                 for (int z = 0; z < 12; z++) {
                     float v_op = clampf(f->shape_enh[z] / fg_t, 0.0f, 1.0f);
                     float v_pk = clampf(f->shape_enh[z] / edge_norm_den, 0.0f, 1.0f);
-                    s_target[z] = lerpf(v_op, v_pk, edge_blend);
+                    float v_rel = clampf((f->shape_enh[z] - s_min * 0.70f) / rel_den, 0.0f, 1.0f);
+                    float v_edge = lerpf(v_pk, v_rel, rel_blend);
+                    s_target[z] = lerpf(v_op, v_edge, edge_blend);
                 }
             } else {
                 float s_peak = 0.20f;
@@ -435,11 +455,12 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
             int best_idx = 0;
             float best_cost = 1e30f;
 
-            if (pure_binary && !structured && n_calm > 0) {
-                /* Featureless gradient wash in pure mode: pick cleanly along sorted calm ramp */
+            if (!tonal_only && !structured && n_calm > 0) {
+                /* Featureless gradient wash: pick cleanly along sorted calm halftone ramp */
                 for (int ci = 0; ci < n_calm; ci++) {
                     int gi = calm_idx[ci];
-                    float dt = fabsf(b_target - glyphs[gi].pure_density);
+                    float g_d = pure_binary ? glyphs[gi].pure_density : glyphs[gi].density;
+                    float dt = fabsf(b_target - g_d);
                     if (dt < best_cost) {
                         best_cost = dt;
                         best_idx = gi;
@@ -456,19 +477,19 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                     if (cost >= best_cost) continue;
 
                     /* Calm shading guard in non-pure flat skies */
-                    if (!pure_binary && smooth_mask > 0.35f) {
-                        if (!g->shading_safe) cost += 0.018f * smooth_mask;
-                        if (gi > 0) cost += 0.012f * smooth_mask * g->coherence;
+                    if (!pure_binary && smooth_mask > 0.32f) {
+                        if (!g->shading_safe) cost += 0.030f * smooth_mask;
+                        if (gi > 0) cost += 0.014f * smooth_mask * g->coherence;
                         if (cost >= best_cost) continue;
                     }
 
                     if (w_shape > 0.01f) {
                         float best_ds = 0.0f;
-                        if (pure_binary) {
+                        if (pure_binary || (structured && edge_gate > 0.25f)) {
                             /* 3-shift horizontal tolerance (-1, 0, +1 zone col) for hairline alignment */
                             best_ds = 1e30f;
                             for (int sh = -1; sh <= 1; sh++) {
-                                float ds = (sh != 0) ? 0.055f : 0.0f;
+                                float ds = (sh != 0) ? 0.058f : 0.0f;
                                 for (int zy = 0; zy < 4; zy++) {
                                     for (int zx = 0; zx < 3; zx++) {
                                         int gzx = zx - sh;
@@ -516,13 +537,16 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                 }
             }
 
+            float eff_gd = glyphs[best_idx].density;
+            float t_hyb_rep = powf(clampf((eff_gd - 0.08f) / 0.80f, 0.0f, 1.0f), 1.0f / 0.82f);
+            float t_op_rep = clampf(fg_t * eff_gd, 0.0f, 1.0f);
             float achieved = pure_binary
                 ? glyphs[best_idx].pure_density
-                : clampf(fg_t * glyphs[best_idx].density, 0.0f, 1.0f);
+                : lerpf(t_hyb_rep, t_op_rep, edge_gate * 0.70f);
             float eff_dither = (pure_binary && !structured)
                 ? smooth_dither
-                : clampf(cfg->dither, 0.0f, 1.0f);
-            float edge_att = (pure_binary && !structured)
+                : (!structured ? clampf(cfg->dither * 1.35f, 0.0f, 0.75f) : clampf(cfg->dither, 0.0f, 1.0f));
+            float edge_att = (!structured)
                 ? 1.0f
                 : (1.0f - 0.68f * edge_gate);
             float q_err = (f->t_raw >= black_gate)
@@ -533,7 +557,7 @@ MaError ma_match_grid(const MaWorkField *wf, const MaFontAtlas *atlas,
                 const int n_dx[4] = { dir, -dir, 0, dir };
                 const int n_dy[4] = { 0, 1, 1, 1 };
                 const float n_w[4] = { 7.0f / 16.0f, 3.0f / 16.0f, 5.0f / 16.0f, 1.0f / 16.0f };
-                float jump_den = (pure_binary && !structured) ? 0.24f : 0.14f;
+                float jump_den = (!structured) ? 0.24f : 0.14f;
                 for (int k = 0; k < 4; k++) {
                     int nx = gx + n_dx[k];
                     int ny = gy + n_dy[k];
