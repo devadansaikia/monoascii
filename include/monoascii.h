@@ -90,9 +90,10 @@ typedef struct {
     uint8_t bg[3];
     bool invert;
 
-    float contrast;             /* Default 1.12 */
+    float contrast;             /* Default 1.10 */
     float brightness;           /* Default 0.0 (-0.5..0.5) */
     float gamma;                /* Default 1.0 */
+    bool auto_tone;             /* Per-image auto exposure/contrast/gamma calibration */
     float clahe;                /* Local contrast blend 0..1 (default 0.22) */
     float sharpness;            /* Pre-quantize unsharp boost 0..1.5 (default 0.40) */
     float dither;               /* Error diffusion strength 0..1 (default 0.25) */
@@ -123,7 +124,8 @@ typedef struct {
     uint32_t codepoint;
     uint8_t *bitmap;            /* cell_w * cell_h grayscale alpha */
     float raw_density;          /* Mean raw alpha in cell [0..1] */
-    float density;              /* Normalized perceptual glyph weight [0..1] */
+    float density;              /* Normalized opacity-domain glyph weight [0..1] */
+    float pure_density;         /* Perceptual full-opacity luminance weight [0..1] */
     float shape[6];             /* Legacy 2x3 summary (kept for API compatibility) */
     float shape12[12];          /* 3x4 staggered Gaussian zone coverages (globally normalized) */
     float hog16[16];            /* 2x2 quadrants x 4 unsigned orientations (AISS/HOG) */

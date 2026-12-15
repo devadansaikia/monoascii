@@ -58,11 +58,12 @@ void ma_config_default(MaConfig *cfg) {
     cfg->contrast = 1.10f;
     cfg->brightness = 0.0f;
     cfg->gamma = 1.0f;
+    cfg->auto_tone = true;
     cfg->clahe = 0.22f;
     cfg->sharpness = 0.40f;
-    cfg->dither = 0.25f;
-    cfg->shape_weight = 1.10f;
-    cfg->edge_weight = 1.15f;
+    cfg->dither = 0.48f;
+    cfg->shape_weight = 0.95f;
+    cfg->edge_weight = 1.10f;
     cfg->tone_floor = 0.04f;
     cfg->edge_boost = 0.55f;
     cfg->black_floor = 0.09f;
@@ -103,11 +104,12 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
         cfg->font_size = 10;
         cfg->line_height = 0.90f;
         cfg->contrast = 1.10f;
+        cfg->auto_tone = true;
         cfg->clahe = 0.22f;
         cfg->sharpness = 0.42f;
-        cfg->dither = 0.25f;
-        cfg->shape_weight = 1.10f;
-        cfg->edge_weight = 1.15f;
+        cfg->dither = 0.48f;
+        cfg->shape_weight = 0.95f;
+        cfg->edge_weight = 1.10f;
         cfg->tone_floor = 0.04f;
         cfg->edge_boost = 0.55f;
         cfg->black_floor = 0.09f;
@@ -119,15 +121,16 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
         cfg->charset = MA_CHARSET_STANDARD;
         cfg->font_size = 10;
         cfg->line_height = 0.90f;
-        cfg->contrast = 1.15f;
-        cfg->clahe = 0.16f;
-        cfg->sharpness = 0.48f;
-        cfg->dither = 0.72f;
-        cfg->shape_weight = 1.15f;
-        cfg->edge_weight = 1.25f;
+        cfg->contrast = 1.12f;
+        cfg->auto_tone = true;
+        cfg->clahe = 0.18f;
+        cfg->sharpness = 0.46f;
+        cfg->dither = 0.55f;
+        cfg->shape_weight = 0.95f;
+        cfg->edge_weight = 1.15f;
         cfg->tone_floor = 1.0f;
-        cfg->black_floor = 0.11f;
-        cfg->edge_focus = 0.75f;
+        cfg->black_floor = 0.10f;
+        cfg->edge_focus = 0.72f;
         return true;
     }
     if (strcasecmp(preset_name, "fine") == 0) {
@@ -136,15 +139,16 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
         cfg->font_size = 8;
         cfg->line_height = 0.88f;
         cfg->contrast = 1.12f;
-        cfg->clahe = 0.24f;
+        cfg->auto_tone = true;
+        cfg->clahe = 0.22f;
         cfg->sharpness = 0.45f;
-        cfg->dither = 0.22f;
-        cfg->shape_weight = 1.15f;
-        cfg->edge_weight = 1.25f;
+        cfg->dither = 0.45f;
+        cfg->shape_weight = 0.95f;
+        cfg->edge_weight = 1.15f;
         cfg->tone_floor = 0.04f;
         cfg->edge_boost = 0.60f;
         cfg->black_floor = 0.09f;
-        cfg->edge_focus = 0.74f;
+        cfg->edge_focus = 0.70f;
         return true;
     }
     if (strcasecmp(preset_name, "bold") == 0) {

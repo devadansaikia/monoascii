@@ -40,11 +40,12 @@ static void print_usage(const char *prog) {
         "      --contrast <f>        Contrast multiplier (default: 1.10)\n"
         "      --brightness <f>      Brightness offset -0.5..0.5 (default: 0.0)\n"
         "      --gamma <f>           Tone gamma (default: 1.0)\n"
+        "      --auto | --no-auto    Per-image auto exposure/contrast calibration (default: on)\n"
         "      --clahe <f>           Local contrast blend 0..1 (default: 0.22)\n"
         "      --sharpness <f>       Pre-quantize unsharp boost 0..1.5 (default: 0.40)\n"
-        "      --dither <f>          Edge-aware error diffusion 0..1 (default: 0.25)\n"
-        "      --shape <f>           Sub-cell structural match weight (default: 1.10)\n"
-        "      --edge <f>            Directional orientation weight (default: 1.15)\n"
+        "      --dither <f>          Edge-aware error diffusion 0..1 (default: 0.48)\n"
+        "      --shape <f>           Sub-cell structural match weight (default: 0.95)\n"
+        "      --edge <f>            Directional orientation weight (default: 1.10)\n"
         "      --floor <f>           Min fg opacity floor 0..1 (default: 0.04)\n"
         "      --black-floor <f>     Pure black preservation toe 0..0.4 (default: 0.09)\n"
         "      --edge-focus <f>      Outline priority over fill 0..1 (default: 0.68)\n"
@@ -362,6 +363,10 @@ int main(int argc, char **argv) {
             NEED_ARG(); if (!parse_float(argv[++i], &cfg.brightness)) return 2;
         } else if (strcmp(a, "--gamma") == 0) {
             NEED_ARG(); if (!parse_float(argv[++i], &cfg.gamma) || cfg.gamma <= 0.05f) return 2;
+        } else if (strcmp(a, "--auto") == 0) {
+            cfg.auto_tone = true;
+        } else if (strcmp(a, "--no-auto") == 0) {
+            cfg.auto_tone = false;
         } else if (strcmp(a, "--clahe") == 0) {
             NEED_ARG(); if (!parse_float(argv[++i], &cfg.clahe)) return 2;
         } else if (strcmp(a, "--sharpness") == 0) {

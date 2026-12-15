@@ -113,8 +113,10 @@ static float *build_zone_weights(int cw, int ch) {
 }
 
 static bool is_calm_shading_cp(uint32_t cp) {
+    if (cp >= 0x2580 && cp <= 0x259F) return true;
+    if (cp >= 0x2800 && cp <= 0x28FF) return true;
     if (cp >= 128) return false;
-    static const char *CALM = " .'`^\",:;~-=+*oOxX#%@8";
+    static const char *CALM = " .'`^\",:;+*#%@";
     return strchr(CALM, (int)cp) != NULL;
 }
 
@@ -368,11 +370,12 @@ MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
     out->max_raw_density = max_raw;
     out->max_zone_peak = max_zp;
 
-    /* Globally normalize density and 12-zone shape vectors (preserving true ink scale!) */
+    /* Globally normalize density, perceptual pure_density, and 12-zone shape vectors */
     for (int i = 0; i < num_codepoints; i++) {
         float norm_d = glyphs[i].raw_density / max_raw;
         if (norm_d > 1.0f) norm_d = 1.0f;
         glyphs[i].density = powf(norm_d, 0.88f);
+        glyphs[i].pure_density = powf(norm_d, 0.68f);
 
         for (int z = 0; z < 12; z++) {
             float v = glyphs[i].shape12[z] / max_zp;

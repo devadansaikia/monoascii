@@ -32,6 +32,12 @@ static inline float lerpf(float a, float b, float t) {
     return a + (b - a) * t;
 }
 
+static inline float smooth01(float v, float lo, float hi) {
+    if (hi <= lo) return v >= hi ? 1.0f : 0.0f;
+    float t = clampf((v - lo) / (hi - lo), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 /* Mitchell-Netravali cubic filter (B=1/3, C=1/3): crisp with minimal ringing */
 static inline float mitchell(float x) {
     x = fabsf(x);
@@ -495,42 +501,56 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
     bool is_light_paper = detect_light_paper(lum, alpha, grid_w, grid_h, &paper_l);
     MaRenderMode rmode = cfg->mode;
     if (rmode == MA_MODE_AUTO) {
-        rmode = is_light_paper ? MA_MODE_INK : MA_MODE_HYBRID;
+        rmode = is_light_paper ? MA_MODE_INK : MA_MODE_PURE;
     }
 
-    /* Auto-levels anchored gently on [p005..p995] */
+    /* Compute histogram & percentiles for scene-adaptive autoTone calibration */
     uint32_t hist[256] = {0};
     uint32_t op_cnt = 0;
+    uint32_t dark_cnt = 0, bright_cnt = 0;
     for (size_t i = 0; i < n; i++) {
         if (alpha[i] < 0.2f) continue;
-        int b = (int)(lum[i] * 255.0f + 0.5f);
+        float lv = lum[i];
+        int b = (int)(lv * 255.0f + 0.5f);
         if (b < 0) b = 0;
         if (b > 255) b = 255;
         hist[b]++;
         op_cnt++;
+        if (lv < 0.08f) dark_cnt++;
+        if (lv > 0.92f) bright_cnt++;
     }
 
-    float p_lo = 0.0f, p_hi = 1.0f;
+    float p01 = 0.0f, p05 = 0.0f, p50 = 0.5f, p75 = 0.75f, p95 = 0.95f, p99 = 1.0f;
     if (op_cnt > 64) {
-        uint32_t t_lo = (uint32_t)(op_cnt * 0.005f);
-        uint32_t t_hi = (uint32_t)(op_cnt * 0.995f);
+        const float targets[6] = { 0.01f, 0.05f, 0.50f, 0.75f, 0.95f, 0.99f };
+        float vals[6] = { 0.0f, 0.0f, 0.5f, 0.75f, 0.95f, 1.0f };
         uint32_t acc = 0;
-        bool got_lo = false;
-        for (int i = 0; i < 256; i++) {
+        int ti = 0;
+        for (int i = 0; i < 256 && ti < 6; i++) {
             acc += hist[i];
-            if (!got_lo && acc >= t_lo) { p_lo = (float)i / 255.0f; got_lo = true; }
-            if (acc >= t_hi) { p_hi = (float)i / 255.0f; break; }
+            while (ti < 6 && acc >= (uint32_t)(op_cnt * targets[ti])) {
+                vals[ti] = (float)i / 255.0f;
+                ti++;
+            }
         }
+        p01 = vals[0]; p05 = vals[1]; p50 = vals[2];
+        p75 = vals[3]; p95 = vals[4]; p99 = vals[5];
     }
 
-    /* Gentle percentile normalization: anchor blacks down cleanly without lifting dark scenes into gray */
-    float span = p_hi - p_lo;
-    float stretch_blend = (rmode == MA_MODE_INK) ? 0.22f : 0.45f;
+    float dark_frac = (op_cnt > 0) ? (float)dark_cnt / (float)op_cnt : 0.0f;
+    float bright_frac = (op_cnt > 0) ? (float)bright_cnt / (float)op_cnt : 0.0f;
+
+    /* Protect genuine deep black voids while expanding hazy lifted blacks cleanly */
+    float lo_anchor = (p05 < 0.04f || dark_frac > 0.28f) ? 0.0f : fmaxf(0.0f, p01 - 0.025f);
+    float hi_anchor = (p99 - lo_anchor > 0.14f && p99 < 0.94f)
+        ? lerpf(1.0f, fmaxf(p99, 0.45f), 0.62f)
+        : 1.0f;
+    float span = hi_anchor - lo_anchor;
+    float stretch_blend = (rmode == MA_MODE_INK) ? 0.22f : (cfg->auto_tone ? 0.60f : 0.45f);
     for (size_t i = 0; i < n; i++) {
         float v = lum[i];
         if (span > 0.10f) {
-            float hi_ref = (p_hi > 0.35f) ? p_hi : 1.0f;
-            float s = clampf((v - p_lo) / fmaxf(0.10f, hi_ref - p_lo), 0.0f, 1.0f);
+            float s = clampf((v - lo_anchor) / span, 0.0f, 1.0f);
             v = lerpf(v, s, stretch_blend);
         }
         work_a[i] = v;
@@ -540,12 +560,46 @@ MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,
     float clahe_amt = (rmode == MA_MODE_INK) ? cfg->clahe * 0.25f : cfg->clahe;
     apply_clahe(work_a, alpha, grid_w, grid_h, clahe_amt, work_b);
 
-    /* Contrast / brightness / gamma */
+    /* Per-image autoTone (contrast / gamma / brightness calibration) */
+    float auto_contrast = 1.0f, auto_gamma = 1.0f, auto_brightness = 0.0f;
+    if (cfg->auto_tone && op_cnt > 64 && rmode != MA_MODE_INK) {
+        float dyn90 = p95 - p05;
+        /* Narrow/misty dynamic range: expand tonal separation smoothly */
+        if (dyn90 > 0.12f && dyn90 < 0.56f) {
+            auto_contrast *= clampf(0.64f / dyn90, 1.0f, 1.34f);
+        }
+        if (p50 < 0.28f && p95 > 0.36f && dark_frac < 0.78f) {
+            /* Moody/low-key atmospheric scenes: lift midtones clearly while black_floor protects void */
+            float t = clampf((p50 - 0.10f) / 0.18f, 0.0f, 1.0f);
+            auto_gamma *= lerpf(0.76f, 0.94f, t);
+        } else if (dark_frac >= 0.78f && p95 < 0.40f) {
+            /* Sparse space / silhouette scenes on mostly black: boost bright details slightly, guard void */
+            auto_contrast *= 1.12f;
+            auto_gamma *= 0.94f;
+        } else if (p50 > 0.56f && p75 > 0.70f && !is_light_paper) {
+            /* Bright high-key daytime scenes on dark ground: prevent blown @/@ walls in sky/snow */
+            float hk = clampf((p50 - 0.56f) / 0.24f, 0.0f, 1.0f);
+            auto_gamma *= lerpf(1.06f, 1.24f, hk);
+            auto_brightness -= 0.03f * hk;
+        }
+        (void)bright_frac;
+    }
+
+    /* Contrast / brightness / gamma (preserve deep black floor when auto_tone lifts shadows) */
+    float eff_contrast = clampf(cfg->contrast * auto_contrast, 0.40f, 2.50f);
+    float eff_brightness = clampf(cfg->brightness + auto_brightness, -0.50f, 0.50f);
+    float bf_guard = clampf(cfg->black_floor, 0.0f, 0.45f);
+    float toe_lo = bf_guard * 0.85f;
+    float toe_hi = fmaxf(bf_guard * 2.40f, 0.24f);
     for (size_t i = 0; i < n; i++) {
-        float v = (work_b[i] - 0.5f) * cfg->contrast + 0.5f + cfg->brightness;
+        float v = (work_b[i] - 0.5f) * eff_contrast + 0.5f + eff_brightness;
         v = clampf(v, 0.0f, 1.0f);
-        if (fabsf(cfg->gamma - 1.0f) > 1e-3f) {
-            v = powf(v, cfg->gamma);
+        float w_auto = (auto_gamma < 1.0f && bf_guard > 0.005f)
+            ? smooth01(v, toe_lo, toe_hi)
+            : 1.0f;
+        float eff_gamma = clampf(cfg->gamma * lerpf(1.0f, auto_gamma, w_auto), 0.20f, 4.00f);
+        if (fabsf(eff_gamma - 1.0f) > 1e-3f) {
+            v = powf(v, eff_gamma);
         }
         work_a[i] = v;
     }
