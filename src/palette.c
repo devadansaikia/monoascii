@@ -82,6 +82,7 @@ void ma_config_default(MaConfig *cfg) {
     cfg->video_crf = 31;
     cfg->video_preset = NULL;
     cfg->video_codec = NULL;
+    cfg->video_pix_fmt = NULL;
     cfg->temporal_stability = 0.75f;
     cfg->motion_boost = 0.65f;
     cfg->no_audio = false;

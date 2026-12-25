@@ -655,6 +655,8 @@ void ma_yuv420_to_lstar_mt(MaWorkerPool *pool, const uint8_t *yuv, int stride_w,
                 memset(vs->blk_had_mot, 0, nblks);
                 memset(vs->row_dirty, 1, (size_t)vs->blk_nby);
                 vs->blk_cache_ready = true;
+                vs->blk_bypass = false;
+                vs->blk_dirty_frac = 1.0f;
             } else {
                 DirtyDetectCtx dctx = {
                     .y_new = yuv,
@@ -694,7 +696,20 @@ void ma_yuv420_to_lstar_mt(MaWorkerPool *pool, const uint8_t *yuv, int stride_w,
                         }
                     }
                 }
-                use_blk = true;
+                size_t dirty_blks = 0;
+                for (size_t i = 0; i < nblks; i++) dirty_blks += vs->blk_prep_dirty[i];
+                vs->blk_dirty_frac = (nblks > 0) ? ((float)dirty_blks / (float)nblks) : 1.0f;
+                if (vs->blk_dirty_frac > 0.75f) {
+                    /* High dirty coverage (e.g. camera panning): bypass block-skip bookkeeping
+                     * and keep committed_yuv synced with a single linear memcpy. */
+                    memcpy(vs->committed_yuv, yuv, yuv_total);
+                    memset(vs->blk_had_mot, 0, nblks);
+                    vs->blk_bypass = true;
+                    use_blk = false;
+                } else {
+                    vs->blk_bypass = false;
+                    use_blk = true;
+                }
             }
         }
     } else if (vs) {
@@ -2021,13 +2036,18 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
         p75 = vals[3]; p95 = vals[4]; p99 = vals[5];
     }
 
+    bool scene_cut = false;
+    float pan_w = (vs && vs->has_prev_frame) ? smooth01(vs->blk_dirty_frac, 0.35f, 0.80f) : 0.0f;
     if (vs) {
         float cur_p[6] = { p01, p05, p50, p75, p95, p99 };
-        if (!vs->ema_valid || fabsf(p50 - vs->ema_p[2]) > 0.18f) {
+        scene_cut = (!vs->ema_valid || fabsf(p50 - vs->ema_p[2]) > 0.18f);
+        if (scene_cut) {
             memcpy(vs->ema_p, cur_p, sizeof(cur_p));
             vs->ema_valid = true;
+            vs->ink_ref_valid = false;
         } else {
             float alpha_ema = lerpf(0.35f, 0.12f, clampf(cfg->temporal_stability, 0.0f, 1.0f));
+            alpha_ema *= lerpf(1.0f, 0.25f, pan_w);
             for (int k = 0; k < 6; k++) {
                 vs->ema_p[k] = lerpf(vs->ema_p[k], cur_p[k], alpha_ema);
             }
@@ -2136,12 +2156,13 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
             build_clahe_segments(cctx, grid_w, tx0, tx1);
             ma_pool_run_steal(pool, 48, 2, clahe_tile_worker, cctx);
             if (vs) {
-                if (vs->clahe_ema_valid) {
+                if (vs->clahe_ema_valid && !scene_cut) {
+                    float clahe_alpha = lerpf(0.25f, 0.08f, pan_w);
                     for (int i = 0; i < 6 * 128 * 8; i++) {
-                        cctx->cdfs[i] = lerpf(vs->clahe_cdfs[i], cctx->cdfs[i], 0.25f);
+                        cctx->cdfs[i] = lerpf(vs->clahe_cdfs[i], cctx->cdfs[i], clahe_alpha);
                     }
                     for (int i = 0; i < 6 * 8; i++) {
-                        cctx->tile_gain[i] = lerpf(vs->clahe_gains[i], cctx->tile_gain[i], 0.25f);
+                        cctx->tile_gain[i] = lerpf(vs->clahe_gains[i], cctx->tile_gain[i], clahe_alpha);
                     }
                 }
                 memcpy(vs->clahe_cdfs, cctx->cdfs, sizeof(cctx->cdfs));
@@ -2165,11 +2186,13 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
                 }
             }
             bool allow_skip = (use_fused_ring && vs->blk_cache_ready && vs->has_prev_frame &&
-                               vs->full_box && vs->temporal_active &&
+                               vs->full_box && vs->temporal_active && !vs->blk_bypass &&
                                vs->blk_prep_dirty && vs->row_dirty);
-            bool tone_changed = !vs->has_prev_frame || (max_td > 0.025f) || (max_gd > 0.150f);
+            float td_thr = lerpf(0.025f, 0.085f, pan_w);
+            float gd_thr = lerpf(0.150f, 0.380f, pan_w);
+            bool tone_changed = !vs->has_prev_frame || scene_cut || (max_td > td_thr) || (max_gd > gd_thr);
             use_blk_skip = allow_skip && !tone_changed;
-            vs->blk_tone_reset = !allow_skip || tone_changed;
+            vs->blk_tone_reset = !vs->has_prev_frame || tone_changed;
             if (tone_changed) {
                 memcpy(vs->committed_tlut, tctx->lut, sizeof(vs->committed_tlut));
                 memcpy(vs->committed_gains, cctx->tile_gain, sizeof(vs->committed_gains));
@@ -2287,6 +2310,21 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
             ? ((float)hist_percentile_bin(b_hist, cnt_b, 0.50f) / 255.0f)
             : paper_l;
         bool dark_paper = (ref_paper < 0.40f);
+        if (vs) {
+            if (!vs->ink_ref_valid) {
+                vs->ink_ref_paper = ref_paper;
+                vs->ink_dark_paper = dark_paper;
+                vs->ink_ref_valid = true;
+            } else {
+                float r_alpha = lerpf(0.20f, 0.06f, pan_w);
+                vs->ink_ref_paper = lerpf(vs->ink_ref_paper, ref_paper, r_alpha);
+                ref_paper = vs->ink_ref_paper;
+                /* Hysteresis around 0.40 avoids flipping an entire clip on border noise */
+                if (vs->ink_dark_paper && ref_paper > 0.48f) vs->ink_dark_paper = false;
+                else if (!vs->ink_dark_paper && ref_paper < 0.32f) vs->ink_dark_paper = true;
+                dark_paper = vs->ink_dark_paper;
+            }
+        }
 
         uint32_t c_hist[256] = {0};
         uint32_t c_cnt = 0;
@@ -2317,7 +2355,13 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
             ink[i] = v * alpha[i];
         }
     } else if (rmode == MA_MODE_EDGE) {
-        float *tmp2 = calloc(n, sizeof(float));
+        float *tmp2 = NULL;
+        if (vs) {
+            if (!vs->edge_tmp) vs->edge_tmp = malloc(n * sizeof(float));
+            tmp2 = vs->edge_tmp;
+        } else {
+            tmp2 = calloc(n, sizeof(float));
+        }
         if (tmp2) {
             blur5_mt(pool, work_b, work_a, tmp2, grid_w, grid_h);
             blur5_mt(pool, work_a, tmp2, work_c, grid_w, grid_h);
@@ -2331,7 +2375,7 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
                 if (cfg->invert) v = 1.0f - v;
                 ink[i] = v * alpha[i];
             }
-            free(tmp2);
+            if (!vs) free(tmp2);
         }
     }
 

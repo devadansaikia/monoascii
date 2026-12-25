@@ -101,8 +101,110 @@ def main():
             print(f"{label:<22} 1920x1080  {dt_ms:8.1f}  {r:8.4f} {ch_diff:12d}  {status}")
             assert r >= 0.80, f"{label} correlation too low: {r:.4f}"
 
-        # 4. Verify SVG, TXT, ANSI, JPEG, WebP output formats
+        # 4. Multi-mode & full-preset coverage on still wallpapers
+        print("-" * 76)
+        print("Multi-mode & preset still coverage (1280x720):")
         sample = os.path.join(WALL_ROOT, "Abstract & Dark Art/minimal-vector-sunset-highway.png")
+        fuji = os.path.join(WALL_ROOT, "Nature & Landscapes/mount-fuji-dusk-lake-kawaguchi.jpg")
+        manga = os.path.join(WALL_ROOT, "Anime & Manga/anime-girl-glasses-monochrome.png")
+        mode_cases = [
+            ("Mode/auto",    fuji,   ["--mode", "auto"],   0.85, True),
+            ("Mode/hybrid",  fuji,   ["--mode", "hybrid"], 0.85, True),
+            ("Mode/pure",    fuji,   ["--mode", "pure"],   0.78, True),
+            ("Mode/tonal",   fuji,   ["--mode", "tonal"],  0.85, True),
+            ("Mode/edge",    manga,  ["--mode", "edge"],   0.25, True),
+            ("Mode/ink",     manga,  ["--mode", "ink"],    0.75, True),
+            ("Preset/wallpaper", fuji, ["--preset", "wallpaper"], 0.85, True),
+            ("Preset/crisp",     fuji, ["--preset", "crisp"],     0.78, True),
+            ("Preset/fine",      fuji, ["--preset", "fine"],      0.85, True),
+            ("Preset/bold",      fuji, ["--preset", "bold"],      0.80, True),
+            ("Preset/etching",   manga, ["--preset", "etching"],  0.25, True),
+            ("Preset/crt",       fuji, ["--preset", "crt"],       0.80, False),
+            ("Preset/print",     fuji, ["--preset", "print"],     0.85, False),
+        ]
+        for label, sp, extra, min_r, check_mono in mode_cases:
+            out_path = os.path.join(tmp, label.replace("/", "_") + ".png")
+            t0 = time.perf_counter()
+            res = subprocess.run([BIN, "-s", "1280x720", sp, out_path] + extra,
+                                 capture_output=True, text=True)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            assert res.returncode == 0, f"{label} failed: {res.stderr}"
+            out_img = Image.open(out_path).convert("RGB")
+            assert out_img.size == (1280, 720), f"{label} bad size {out_img.size}"
+            out_arr = np.asarray(out_img, dtype=np.float32)
+            ch_diff = int(max(np.abs(out_arr[..., 0] - out_arr[..., 1]).max(),
+                              np.abs(out_arr[..., 1] - out_arr[..., 2]).max()))
+            if check_mono:
+                assert ch_diff == 0, f"{label} leaked color diff={ch_diff}"
+            # Verify non-degenerate output (has actual dark/bright contrast)
+            luma = np.asarray(out_img.convert("L"), dtype=np.float32)
+            std_l = float(luma.std())
+            assert std_l > 8.0, f"{label} output nearly flat std={std_l:.2f}"
+            src_im = Image.open(sp).convert("L")
+            src_fit = ImageOps.fit(src_im, (1280, 720), method=Image.Resampling.LANCZOS)
+            src_small = np.asarray(src_fit.resize((80, 45), Image.Resampling.BOX), dtype=np.float32)
+            out_small = np.asarray(out_img.convert("L").resize((80, 45), Image.Resampling.BOX), dtype=np.float32)
+            r = pearson_corr(src_small, out_small)
+            if "ink" in label or "print" in label or "edge" in label or "etching" in label:
+                r = max(r, pearson_corr(255.0 - src_small, out_small))
+            if "edge" in label or "etching" in label:
+                # Edge modes highlight outlines rather than broad fill; verify strong edge correlation
+                src_dx = np.abs(np.diff(np.asarray(src_fit.resize((160, 90), Image.Resampling.BOX), dtype=np.float32), axis=1))
+                out_dx = np.abs(np.diff(np.asarray(out_img.convert("L").resize((160, 90), Image.Resampling.BOX), dtype=np.float32), axis=1))
+                er = pearson_corr(src_dx, out_dx)
+                print(f"{label:<22} 1280x720   {dt_ms:8.1f}  {er:8.4f} {ch_diff:12d}  OK (edge_r)")
+                assert er >= min_r, f"{label} edge corr too low: {er:.4f}"
+            else:
+                print(f"{label:<22} 1280x720   {dt_ms:8.1f}  {r:8.4f} {ch_diff:12d}  OK")
+                assert r >= min_r, f"{label} correlation too low: {r:.4f}"
+
+        # 5. Multi-mode video stability & --pix-fmt verification on a tiny synthetic clip
+        print("-" * 76)
+        print("Multi-mode video stability & --pix-fmt checks (640x360, 18f):")
+        synth_mp4 = os.path.join(tmp, "synth_static_edge.mp4")
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x101010:s=640x360:r=30:d=0.6",
+            "-vf", "drawbox=x=220:y=100:w=200:h=160:color=0xd8d8d8:t=fill,"
+                   "drawbox=x=250:y=130:w=140:h=100:color=0x303030:t=4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", synth_mp4
+        ], check=True)
+        for m in ["auto", "hybrid", "pure", "tonal", "edge", "ink"]:
+            v_out = os.path.join(tmp, f"vid_{m}.mp4")
+            r = subprocess.run([BIN, synth_mp4, "-o", v_out, "-s", "640x360", "--mode", m, "--crf", "26"],
+                               capture_output=True, text=True)
+            assert r.returncode == 0 and os.path.getsize(v_out) > 256, f"video mode {m} failed: {r.stderr}"
+            raw = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-i", v_out,
+                "-vf", "crop=160:100:20:20,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"
+            ])
+            stride = 160 * 100
+            nfr = len(raw) // stride
+            assert nfr >= 10, f"video mode {m} too few frames: {nfr}"
+            mdiffs = []
+            for k in range(nfr - 1):
+                a = np.frombuffer(raw[k*stride:(k+1)*stride], dtype=np.uint8).astype(np.float32)
+                b = np.frombuffer(raw[(k+1)*stride:(k+2)*stride], dtype=np.uint8).astype(np.float32)
+                mdiffs.append(float(np.abs(a - b).mean()))
+            avg_d = float(np.mean(mdiffs))
+            print(f"Video/{m:<16} 640x360    frames={nfr:2d}  static_diff={avg_d:.4f}/255  OK")
+            assert avg_d < 0.25, f"video mode {m} static region flickered: {avg_d:.4f}/255"
+
+        # Verify --pix-fmt yuv444p on tinted phosphor theme and CLI rejects invalid value
+        v444 = os.path.join(tmp, "vid_444.mp4")
+        r444 = subprocess.run([BIN, synth_mp4, "-o", v444, "-s", "640x360", "--theme", "phosphor", "--pix-fmt", "yuv444p"],
+                              capture_output=True, text=True)
+        assert r444.returncode == 0, f"yuv444p failed: {r444.stderr}"
+        pf = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", v444
+        ], text=True).strip()
+        assert pf == "yuv444p", f"expected yuv444p, got {pf}"
+        rbad = subprocess.run([BIN, synth_mp4, "-o", v444, "--pix-fmt", "nv12"], capture_output=True, text=True)
+        assert rbad.returncode == 2, f"expected exit 2 for invalid pix-fmt, got {rbad.returncode}"
+        print(f"Video/pix_fmt_444      640x360    pix_fmt={pf}  invalid_rejected=OK")
+
+        # 6. Verify SVG, TXT, ANSI, JPEG, WebP output formats
         for ext in ["svg", "txt", "ansi", "jpg", "webp"]:
             p = os.path.join(tmp, f"fmt.{ext}")
             r = subprocess.run([BIN, "-s", "1280x720", sample, p], capture_output=True, text=True)

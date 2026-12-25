@@ -28,6 +28,7 @@ static void test_config_and_themes(void) {
     assert(cfg.fit == MA_FIT_COVER);
     assert(cfg.mode == MA_MODE_AUTO);
     assert(cfg.video_crf == 31);
+    assert(cfg.video_pix_fmt == NULL);
     assert(cfg.fg[0] == 236 && cfg.bg[0] == 11);
 
     size_t n_themes = 0;

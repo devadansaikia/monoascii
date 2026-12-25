@@ -75,8 +75,14 @@ typedef struct {
     bool blk_cache_ready;
     bool blk_cache_used;
     bool blk_tone_reset;
+    bool blk_bypass;
+    float blk_dirty_frac;
     float committed_tlut[1024];
     float committed_gains[6 * 8];
+    float *edge_tmp;          /* Lazy scratch buffer for MA_MODE_EDGE DoG */
+    float ink_ref_paper;
+    bool ink_ref_valid;
+    bool ink_dark_paper;
 
     /* Integrated step=3 YUV histogram (eliminates extra hist pass) */
     uint32_t yuv_hist[256];

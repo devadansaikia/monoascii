@@ -4,7 +4,7 @@ A very lightweight local C99 engine that turns any wallpaper into high-quality m
 
 ## Highlights
 
-- **Tiny native footprint**: ~108 KB stripped C99 binary using standard system libraries (`freetype2`, `fontconfig`, `libpng`, `libjpeg-turbo`, `libwebp`), zero VM or heavy runtime dependencies.
+- **Tiny native footprint**: ~208 KiB unstripped (~195 KiB stripped; ~200 KiB unstripped with `PORTABLE=1`) C99 binary using standard system libraries (`freetype2`, `fontconfig`, `libpng`, `libjpeg-turbo`, `libwebp`), zero VM or heavy runtime dependencies.
 - **Hybrid structural + tonal + directional edge engine**:
   - Linear-light Mitchell resampling (`cover`, `contain`, `stretch`) and CIE `L*` perceptual tone mapping.
   - Tile-based CLAHE local contrast with noise-floor gating and pre-quantize unsharp detail boost.
@@ -19,7 +19,8 @@ A very lightweight local C99 engine that turns any wallpaper into high-quality m
 
 ```bash
 make
-make install   # installs to ~/.local/bin/monoascii
+make PORTABLE=1   # build without host -mavx2 -mfma auto-detection
+make install      # installs to ~/.local/bin/monoascii
 ```
 
 ## Usage

@@ -77,9 +77,9 @@ typedef struct {
     int width;                  /* 0 = auto-detect display (fallback 1920) */
     int height;                 /* 0 = auto-detect display (fallback 1080) */
     const char *font_name;      /* Fontconfig name or file path; NULL = auto monospace */
-    int font_size;              /* Pixel height (default 14); 0 if driven by cols */
+    int font_size;              /* Pixel height (default 10); 0 if driven by cols */
     int cols;                   /* Target columns (0 = derived from font_size) */
-    float line_height;          /* Tightness multiplier (default 1.0) */
+    float line_height;          /* Tightness multiplier (default 0.90) */
 
     MaFitMode fit;
     MaGravity gravity;
@@ -94,19 +94,19 @@ typedef struct {
     uint8_t bg[3];
     bool invert;
 
-    float contrast;             /* Default 1.10 */
+    float contrast;             /* Default 1.06 */
     float brightness;           /* Default 0.0 (-0.5..0.5) */
     float gamma;                /* Default 1.0 */
     bool auto_tone;             /* Per-image auto exposure/contrast/gamma calibration */
     float clahe;                /* Local contrast blend 0..1 (default 0.22) */
-    float sharpness;            /* Pre-quantize unsharp boost 0..1.5 (default 0.40) */
-    float dither;               /* Error diffusion strength 0..1 (default 0.25) */
-    float shape_weight;         /* Sub-cell shape cost weight (default 0.70) */
+    float sharpness;            /* Pre-quantize unsharp boost 0..1.5 (default 0.42) */
+    float dither;               /* Error diffusion strength 0..1 (default 0.42) */
+    float shape_weight;         /* Sub-cell shape cost weight (default 0.95) */
     float edge_weight;          /* Directional orientation cost weight (default 1.15) */
     float tone_floor;           /* Min fg opacity 0..1 in tonal/hybrid (default 0.04) */
-    float edge_boost;           /* Extra opacity lift on strong edges (default 0.55) */
-    float black_floor;          /* Pure black preservation toe 0..0.4 (default 0.09) */
-    float edge_focus;           /* Outline priority over tonal fill 0..1 (default 0.65) */
+    float edge_boost;           /* Extra opacity lift on strong edges (default 0.65) */
+    float black_floor;          /* Pure black preservation toe 0..0.4 (default 0.045) */
+    float edge_focus;           /* Outline priority over tonal fill 0..1 (default 0.72) */
 
     float vignette;             /* Optional edge vignette 0..1 (default 0.0) */
     float bloom;                /* Optional phosphor glow 0..1 (default 0.0) */
@@ -118,9 +118,10 @@ typedef struct {
     bool verbose;
 
     int threads;                /* 0 = auto CPU cores */
-    int video_crf;              /* 0..51, default 22 */
+    int video_crf;              /* 0..51, default 31 */
     const char *video_preset;   /* NULL = "fast" */
     const char *video_codec;    /* NULL = "libx264" */
+    const char *video_pix_fmt;  /* NULL = "yuv420p" ("yuv420p" | "yuv444p") */
     float temporal_stability;   /* 0..1 temporal cell deadband & EMA (default 0.75) */
     float motion_boost;         /* 0..1 moving edge/detail boost (default 0.65) */
     bool no_audio;              /* Drop audio track when converting video */

@@ -478,9 +478,19 @@ MaError ma_process_video(const char *in_path, const char *out_path,
     snprintf(crf_str, sizeof(crf_str), "%d", crf);
     const char *vcodec = (cfg->video_codec && cfg->video_codec[0]) ? cfg->video_codec : "libx264";
     const char *vpreset = (cfg->video_preset && cfg->video_preset[0]) ? cfg->video_preset : "fast";
+    const char *vpixfmt = (cfg->video_pix_fmt && cfg->video_pix_fmt[0]) ? cfg->video_pix_fmt : "yuv420p";
+    if (strcmp(vpixfmt, "yuv420p") != 0 && strcmp(vpixfmt, "yuv444p") != 0) {
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return MA_ERR_ARG;
+    }
     bool is_x264 = (strcmp(vcodec, "libx264") == 0);
     bool is_x265 = (strcmp(vcodec, "libx265") == 0);
     bool is_vaapi = (strstr(vcodec, "_vaapi") != NULL);
+    if (is_vaapi && strcmp(vpixfmt, "yuv444p") == 0) {
+        fprintf(stderr, "error: --pix-fmt yuv444p is incompatible with VAAPI codec '%s'\n", vcodec);
+        sigaction(SIGPIPE, &old_sa, NULL);
+        return MA_ERR_ARG;
+    }
 
     MaOutputFormat fmt = cfg->out_format;
     if (fmt == MA_OUT_AUTO) fmt = ma_infer_format(out_path);
@@ -554,7 +564,7 @@ MaError ma_process_video(const char *in_path, const char *out_path,
                 argv[ac++] = "hvc1";
             }
             argv[ac++] = "-pix_fmt";
-            argv[ac++] = "yuv420p";
+            argv[ac++] = vpixfmt;
         }
         if (fmt == MA_OUT_MP4 || fmt == MA_OUT_MOV) {
             argv[ac++] = "-movflags";

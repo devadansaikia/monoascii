@@ -60,6 +60,7 @@ static void print_usage(const char *prog) {
         "      --crf <0..51>         Video CRF quality (default: 31)\n"
         "      --video-preset <name> Video encoder preset (default: fast)\n"
         "      --video-codec <name>  Video encoder codec (default: libx264)\n"
+        "      --pix-fmt <fmt>       Video pixel format: yuv420p | yuv444p (default: yuv420p)\n"
         "      --temporal <0..1>     Temporal cell stability / anti-flicker (default: 0.75)\n"
         "      --motion-boost <0..1> Dynamic moving edge clarity boost (default: 0.65)\n"
         "      --no-audio            Drop audio stream on video conversion\n"
@@ -511,6 +512,14 @@ int main(int argc, char **argv) {
             NEED_ARG(); cfg.video_preset = argv[++i];
         } else if (strcmp(a, "--video-codec") == 0) {
             NEED_ARG(); cfg.video_codec = argv[++i];
+        } else if (strcmp(a, "--pix-fmt") == 0) {
+            NEED_ARG();
+            const char *pf = argv[++i];
+            if (strcmp(pf, "yuv420p") != 0 && strcmp(pf, "yuv444p") != 0) {
+                fprintf(stderr, "error: --pix-fmt must be yuv420p or yuv444p\n");
+                return 2;
+            }
+            cfg.video_pix_fmt = pf;
         } else if (strcmp(a, "--temporal") == 0) {
             NEED_ARG(); if (!parse_float(argv[++i], &cfg.temporal_stability)) return 2;
         } else if (strcmp(a, "--motion-boost") == 0) {

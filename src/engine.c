@@ -986,14 +986,31 @@ MaError ma_match_grid_fast(const MaWorkField *wf, const MaFontAtlas *atlas,
 
     if (vs) {
         float ts = clampf(cfg->temporal_stability, 0.0f, 1.0f);
+        float thr_mean = lerpf(0.004f, 0.018f, ts);
+        float thr_max  = lerpf(0.015f, 0.062f, ts);
+        float thr_edge = lerpf(0.012f, 0.045f, ts);
+        float thr_mot  = lerpf(0.060f, 0.180f, ts);
+        if (ts > 0.05f) {
+            if (rmode == MA_MODE_PURE) {
+                /* Binary full-opacity transitions are visually harsher; add modest hysteresis */
+                thr_mean *= 1.35f;
+                thr_max  *= 1.25f;
+                thr_edge *= 1.30f;
+            } else if (rmode == MA_MODE_EDGE || rmode == MA_MODE_INK) {
+                /* Stabilize threshold-gated DoG/ink contours against sub-threshold boiling */
+                thr_mean *= 1.30f;
+                thr_max  *= 1.25f;
+                thr_edge *= 1.35f;
+            }
+        }
         VideoMatchCtx vctx = {
             .wf = wf, .atlas = atlas, .cfg = cfg, .vs = vs,
             .cols = cols, .rows = rows, .calm_idx = calm_idx, .n_calm = n_calm,
             .black_gate = black_gate,
-            .thr_mean = lerpf(0.004f, 0.018f, ts),
-            .thr_max  = lerpf(0.015f, 0.062f, ts),
-            .thr_edge = lerpf(0.012f, 0.045f, ts),
-            .thr_mot  = lerpf(0.060f, 0.180f, ts),
+            .thr_mean = thr_mean,
+            .thr_max  = thr_max,
+            .thr_edge = thr_edge,
+            .thr_mot  = thr_mot,
             .skipped = {0}
         };
         ma_pool_run_steal(pool, rows, 2, video_match_row_worker, &vctx);
@@ -1312,6 +1329,7 @@ void ma_video_state_free(MaVideoState *vs) {
     free(vs->cells); free(vs->prev_cells); free(vs->cell_dirty);
     free(vs->committed_yuv);
     free(vs->blk_raw_dirty); free(vs->blk_prep_dirty); free(vs->blk_had_mot); free(vs->row_dirty);
+    free(vs->edge_tmp);
     if (vs->out_buf && vs->out_buf != vs->clean_buf) free(vs->out_buf);
     free(vs->clean_buf);
     memset(vs, 0, sizeof(*vs));
