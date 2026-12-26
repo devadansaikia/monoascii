@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use gpui::RenderImage;
 
 use crate::export::{exe_name, hide_console_window};
-use crate::gpu::RenderBackend;
-use crate::state::{StudioParams, playback_dims_and_font};
+use crate::gpu::{RenderBackend, gpu_is_active};
+use crate::state::{StudioParams, playback_dims_and_font_for_backend};
 use crate::worker::{SourceImage, bgra_to_render_image, rgba_to_render_image};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -532,8 +532,12 @@ impl VideoPlayer {
                 while !stop_bg.load(Ordering::Acquire) {
                     let init_params = params_ref.lock().unwrap().clone();
                     let (init_tw, init_th) = init_params.output.dimensions(info.width, info.height);
-                    let (init_pw, init_ph, _, _) =
-                        playback_dims_and_font(init_tw, init_th, init_params.font_size);
+                    let (init_pw, init_ph, _, _) = playback_dims_and_font_for_backend(
+                        init_tw,
+                        init_th,
+                        init_params.font_size,
+                        gpu_is_active(),
+                    );
                     let dw = init_pw.min(info.width.max(64)).max(2) & !1;
                     let dh = init_ph.min(info.height.max(64)).max(2) & !1;
                     let frame_bytes = (dw as usize) * (dh as usize) * 3;
@@ -609,8 +613,12 @@ impl VideoPlayer {
 
                         let live_params = params_ref.lock().unwrap().clone();
                         let (tw, th) = live_params.output.dimensions(info.width, info.height);
-                        let (pw, ph, p_font, is_scaled) =
-                            playback_dims_and_font(tw, th, live_params.font_size);
+                        let (pw, ph, p_font, is_scaled) = playback_dims_and_font_for_backend(
+                            tw,
+                            th,
+                            live_params.font_size,
+                            gpu_is_active(),
+                        );
                         let want_dw = pw.min(info.width.max(64)).max(2) & !1;
                         let want_dh = ph.min(info.height.max(64)).max(2) & !1;
                         if want_dw != dw || want_dh != dh {

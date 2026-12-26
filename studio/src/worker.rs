@@ -69,6 +69,8 @@ pub struct RenderJob {
     pub source: Arc<SourceImage>,
     pub params: StudioParams,
     pub preview: bool,
+    /// Use fast parallel matching (`true` for previews & video frames; `false` for exact serpentine still settle).
+    pub fast: bool,
 }
 
 pub struct RenderOutput {
@@ -137,7 +139,7 @@ impl RenderWorker {
                             job.source.height,
                             cfg,
                             job.params.font_path.as_deref(),
-                            job.preview,
+                            job.fast,
                         ),
                         None => Err("failed to create monoascii render backend".to_string()),
                     };

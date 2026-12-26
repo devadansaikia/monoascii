@@ -1689,11 +1689,13 @@ impl MonoasciiStudio {
             return;
         };
         self.render_gen = self.render_gen.wrapping_add(1);
+        let fast = preview || self.video_info.is_some();
         self.worker.submit(RenderJob {
             generation: self.render_gen,
             source: src,
             params: self.params.clone(),
             preview,
+            fast,
         });
     }
 

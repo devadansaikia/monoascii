@@ -221,6 +221,16 @@ pub struct MaPreparedFrame {
     pub match_ms: f64,
 }
 
+#[repr(C)]
+pub struct MaAtlasInfo {
+    pub atlas_gen: u64,
+    pub cell_w: c_int,
+    pub cell_h: c_int,
+    pub glyph_count: c_int,
+    pub glyphs: *const MaGlyph,
+    pub zone_weights_t: *const f32,
+}
+
 unsafe extern "C" {
     fn ma_config_default(cfg: *mut MaConfig);
     fn ma_apply_preset(cfg: *mut MaConfig, preset_name: *const c_char) -> bool;
@@ -254,6 +264,12 @@ unsafe extern "C" {
         cfg: *const MaConfig,
         fast_match: bool,
         out: *mut MaPreparedFrame,
+    ) -> c_int;
+    fn ma_session_get_atlas(
+        sess: *mut MaSession,
+        cfg: *const MaConfig,
+        out_w: c_int,
+        out: *mut MaAtlasInfo,
     ) -> c_int;
     fn ma_render_memory(
         src: *const MaImage,
@@ -488,6 +504,104 @@ impl Session {
             prep_ms: pf.prep_ms,
             match_ms: pf.match_ms,
         })
+    }
+
+    /// Ensure the C99 FreeType atlas matches `cfg`/`out_w` and expose read-only slices to `f`.
+    /// Zero raw pointers escape this closure.
+    pub fn with_atlas<R>(
+        &mut self,
+        mut cfg: MaConfig,
+        out_w: u32,
+        font_override: Option<&str>,
+        f: impl FnOnce(AtlasView<'_>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let font_cstr = match font_override {
+            Some(s) if !s.is_empty() => {
+                Some(CString::new(s).map_err(|_| "invalid font path".to_string())?)
+            }
+            _ => None,
+        };
+        cfg.font_name = font_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+
+        let mut info = unsafe { std::mem::zeroed::<MaAtlasInfo>() };
+        let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rc = unsafe { ma_session_get_atlas(self.ptr.as_ptr(), &cfg, out_w as c_int, &mut info) };
+        if rc != MA_OK {
+            return Err(strerror(rc));
+        }
+        if info.glyphs.is_null() || info.glyph_count <= 0 || info.cell_w <= 0 || info.cell_h <= 0 {
+            return Err("engine returned empty font atlas".to_string());
+        }
+        let glyphs = unsafe { std::slice::from_raw_parts(info.glyphs, info.glyph_count as usize) };
+        let zlen = (info.cell_w as usize) * (info.cell_h as usize) * 16;
+        let zone_weights_t = if !info.zone_weights_t.is_null() {
+            unsafe { std::slice::from_raw_parts(info.zone_weights_t, zlen) }
+        } else {
+            &[]
+        };
+        f(AtlasView {
+            atlas_gen: info.atlas_gen,
+            cell_w: info.cell_w as u32,
+            cell_h: info.cell_h as u32,
+            glyphs,
+            zone_weights_t,
+        })
+    }
+}
+
+pub struct AtlasView<'a> {
+    pub atlas_gen: u64,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    pub glyphs: &'a [MaGlyph],
+    /// `cell_w * cell_h * 16` floats (12 zone weights + 4 padding floats per pixel).
+    pub zone_weights_t: &'a [f32],
+}
+
+impl<'a> AtlasView<'a> {
+    pub fn pack_atlas_u8(&self) -> Vec<u8> {
+        let cell_px = (self.cell_w as usize) * (self.cell_h as usize);
+        let raw_len = self.glyphs.len() * cell_px;
+        let padded = (raw_len + 3) & !3;
+        let mut out = vec![0u8; padded.max(4)];
+        for (i, g) in self.glyphs.iter().enumerate() {
+            if !g.bitmap.is_null() {
+                let src = unsafe { std::slice::from_raw_parts(g.bitmap, cell_px) };
+                out[i * cell_px..(i + 1) * cell_px].copy_from_slice(src);
+            }
+        }
+        out
+    }
+
+    pub fn pack_zone_weights_vec4(&self) -> Vec<[f32; 4]> {
+        let cell_px = (self.cell_w as usize) * (self.cell_h as usize);
+        let mut out = Vec::with_capacity(cell_px * 3);
+        if self.zone_weights_t.len() >= cell_px * 16 {
+            for p in 0..cell_px {
+                let base = p * 16;
+                out.push([
+                    self.zone_weights_t[base],
+                    self.zone_weights_t[base + 1],
+                    self.zone_weights_t[base + 2],
+                    self.zone_weights_t[base + 3],
+                ]);
+                out.push([
+                    self.zone_weights_t[base + 4],
+                    self.zone_weights_t[base + 5],
+                    self.zone_weights_t[base + 6],
+                    self.zone_weights_t[base + 7],
+                ]);
+                out.push([
+                    self.zone_weights_t[base + 8],
+                    self.zone_weights_t[base + 9],
+                    self.zone_weights_t[base + 10],
+                    self.zone_weights_t[base + 11],
+                ]);
+            }
+        } else {
+            out.resize(cell_px * 3, [0.0; 4]);
+        }
+        out
     }
 }
 

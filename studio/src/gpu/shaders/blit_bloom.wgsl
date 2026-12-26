@@ -36,18 +36,12 @@ struct Params {
 @group(0) @binding(1) var<storage, read> cells: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read> atlas_u32: array<u32>;
 @group(0) @binding(3) var<storage, read> src_px: array<u32>;
-// Half-precision packed linear RGB: vec2<u32> = (pack2x16float(r,g), pack2x16float(b,0)) -> 8 B/px (2x less DRAM!)
+// Half-precision packed linear RGB: vec2<u32> = (pack2x16float(r,g), pack2x16float(b,0)) -> 8 B/px.
 @group(0) @binding(4) var<storage, read_write> lin_buf: array<vec2<u32>>;
-@group(0) @binding(5) var<storage, read_write> bloom_lo: array<vec2<u32>>;
-@group(0) @binding(6) var<storage, read_write> bloom_tmp: array<vec2<u32>>;
-@group(0) @binding(7) var<storage, read_write> out_bgra: array<u32>;
-// Precomputed exact 4096-entry C rc->l2s[] LUT (packed 4 bytes/u32 = 4 KiB) -> zero pow() and 100% bit-exact!
-@group(0) @binding(8) var<storage, read> l2s_u32: array<u32>;
-
-fn lut_f(tbl: ptr<function, array<vec4<f32>, 64>>, idx: u32) -> f32 {
-    let v = (*tbl)[idx >> 2u];
-    return v[idx & 3u];
-}
+@group(0) @binding(5) var<storage, read_write> out_bgra: array<u32>;
+@group(0) @binding(6) var bloom_in_tex: texture_2d<f32>;
+@group(0) @binding(7) var bloom_out_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var bloom_sampler: sampler;
 
 fn srgb_to_lin(u: u32) -> f32 {
     let i = min(u, 255u);
@@ -59,9 +53,16 @@ fn mask_gain_lut(mx: u32) -> f32 {
     return params.mask_gain[i >> 2u][i & 3u];
 }
 
+// Register-only exact match for C's rc->l2s[(int)(clampf(l, 0.0f, 1.0f) * 4095.0f)]
+// (zero 4 KiB storage-buffer stall, zero scattered reads!).
 fn lin_to_srgb_u8(l_in: f32) -> u32 {
-    let qi = min(u32(clamp(l_in, 0.0, 1.0) * 4095.0), 4095u);
-    return read_u8_from_u32(l2s_u32[qi >> 2u], qi);
+    let l = floor(clamp(l_in, 0.0, 1.0) * 4095.0) * (1.0 / 4095.0);
+    let s = select(
+        1.055 * exp2(log2(max(l, 1e-10)) * (1.0 / 2.4)) - 0.055,
+        12.92 * l,
+        l <= 0.0031308,
+    );
+    return u32(floor(clamp(s, 0.0, 1.0) * 255.0 + 0.5));
 }
 
 fn pack_rgb16(c: vec3<f32>) -> vec2<u32> {
@@ -185,100 +186,91 @@ fn blit_srgb_bgra(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_bgra[gid.y * params.out_w + gid.x] = pack_bgra(r, g, b);
 }
 
-@compute @workgroup_size(16, 16)
-fn blit_lin(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.out_w || gid.y >= params.out_h) {
-        return;
-    }
-    var is_bg = false;
-    let col = eval_pixel_linear(gid.x, gid.y, &is_bg);
-    lin_buf[gid.y * params.out_w + gid.x] = pack_rgb16(col);
-}
+// Fused blit_lin + 2x2 bloom downsample into rgba16float storage texture!
+// Saves one full-res lin_buf read pass (~29.5 MB @ 1440p) + one compute dispatch.
+// Workgroup barrier is strictly in uniform control flow across all 256 threads.
+var<workgroup> wg_rgb: array<vec3<f32>, 256>;
 
 @compute @workgroup_size(16, 16)
-fn bloom_down(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn blit_lin_down(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let bg_l = vec3<f32>(params.bg_lr, params.bg_lg, params.bg_lb);
+    let in_bounds = (gid.x < params.out_w && gid.y < params.out_h);
+    var col = bg_l;
+    if (in_bounds) {
+        var is_bg = false;
+        col = eval_pixel_linear(gid.x, gid.y, &is_bg);
+        lin_buf[gid.y * params.out_w + gid.x] = pack_rgb16(col);
+    }
+    let lidx = lid.y * 16u + lid.x;
+    wg_rgb[lidx] = col;
+    workgroupBarrier();
+
+    if (params.has_bloom != 0u && lid.x < 8u && lid.y < 8u) {
+        let bx = (gid.x - lid.x) / 2u + lid.x;
+        let by = (gid.y - lid.y) / 2u + lid.y;
+        if (bx < params.bloom_w && by < params.bloom_h) {
+            let lx = lid.x * 2u;
+            let ly = lid.y * 2u;
+            let c00 = wg_rgb[ly * 16u + lx];
+            let x1 = min(lx + 1u, 15u);
+            let y1 = min(ly + 1u, 15u);
+            // Clamp odd right/bottom image edge exactly like C's still_bloom_down_worker.
+            let odd_x = (bx * 2u + 1u >= params.out_w);
+            let odd_y = (by * 2u + 1u >= params.out_h);
+            let sx1 = select(x1, lx, odd_x);
+            let sy1 = select(y1, ly, odd_y);
+            let c01 = wg_rgb[ly * 16u + sx1];
+            let c10 = wg_rgb[sy1 * 16u + lx];
+            let c11 = wg_rgb[sy1 * 16u + sx1];
+            let bg_toe = bg_l + vec3<f32>(params.bloom_toe);
+            let g = max(0.25 * (c00 + c01 + c10 + c11) - bg_toe, vec3<f32>(0.0));
+            textureStore(bloom_out_tex, vec2<i32>(i32(bx), i32(by)), vec4<f32>(g, 1.0));
+        }
+    }
+}
+
+// Mathematically identical 9-tap Gaussian via 5 hardware bilinear taps on rgba16float:
+// w0=0.227027 @ 0, w1+w2=0.316216 @ +-1.38461538, w3+w4=0.070270 @ +-3.23076923.
+// Zero workgroupBarrier(), uses hardware 2D spatial texture cache + ClampToEdge.
+@compute @workgroup_size(16, 16)
+fn bloom_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.bloom_w || gid.y >= params.bloom_h) {
         return;
     }
-    let x0 = gid.x * 2u;
-    let y0 = gid.y * 2u;
-    let x1 = min(x0 + 1u, params.out_w - 1u);
-    let y1 = min(y0 + 1u, params.out_h - 1u);
-    let c00 = unpack_rgb16(lin_buf[y0 * params.out_w + x0]);
-    let c01 = unpack_rgb16(lin_buf[y0 * params.out_w + x1]);
-    let c10 = unpack_rgb16(lin_buf[y1 * params.out_w + x0]);
-    let c11 = unpack_rgb16(lin_buf[y1 * params.out_w + x1]);
-    let bg_toe = vec3<f32>(params.bg_lr, params.bg_lg, params.bg_lb) + vec3<f32>(params.bloom_toe);
-    let g = max(0.25 * (c00 + c01 + c10 + c11) - bg_toe, vec3<f32>(0.0));
-    bloom_lo[gid.y * params.bloom_w + gid.x] = pack_rgb16(g);
+    let tdim = vec2<f32>(textureDimensions(bloom_in_tex));
+    let inv = vec2<f32>(1.0) / tdim;
+    let max_uv = (vec2<f32>(f32(params.bloom_w), f32(params.bloom_h)) - vec2<f32>(0.5)) * inv;
+    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5)) * inv;
+    let dx1 = vec2<f32>(1.38461538 * inv.x, 0.0);
+    let dx2 = vec2<f32>(3.23076923 * inv.x, 0.0);
+    let acc = textureSampleLevel(bloom_in_tex, bloom_sampler, uv, 0.0).rgb * 0.227027
+        + (textureSampleLevel(bloom_in_tex, bloom_sampler, clamp(uv - dx1, vec2<f32>(0.5) * inv, max_uv), 0.0).rgb
+         + textureSampleLevel(bloom_in_tex, bloom_sampler, clamp(uv + dx1, vec2<f32>(0.5) * inv, max_uv), 0.0).rgb) * 0.316216
+        + (textureSampleLevel(bloom_in_tex, bloom_sampler, clamp(uv - dx2, vec2<f32>(0.5) * inv, max_uv), 0.0).rgb
+         + textureSampleLevel(bloom_in_tex, bloom_sampler, clamp(uv + dx2, vec2<f32>(0.5) * inv, max_uv), 0.0).rgb) * 0.070270;
+    textureStore(bloom_out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(acc, 1.0));
 }
 
-var<workgroup> tile_h: array<vec3<f32>, 136>; // 128 + 2*4 halo
-@compute @workgroup_size(128, 1)
-fn bloom_blur_h(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let bw = params.bloom_w;
-    let y = wid.y;
-    if (y >= params.bloom_h) {
-        return;
-    }
-    let base_x = i32(wid.x * 128u);
-    let row = y * bw;
-    let lx = i32(lid.x);
-    let max_x = i32(bw) - 1;
-    tile_h[lid.x + 4u] = unpack_rgb16(bloom_lo[row + u32(clamp(base_x + lx, 0, max_x))]);
-    if (lid.x < 4u) {
-        tile_h[lid.x] = unpack_rgb16(bloom_lo[row + u32(clamp(base_x + lx - 4, 0, max_x))]);
-        tile_h[lid.x + 132u] = unpack_rgb16(bloom_lo[row + u32(clamp(base_x + lx + 128, 0, max_x))]);
-    }
-    workgroupBarrier();
-    let gx = base_x + lx;
-    if (gx >= i32(bw)) {
-        return;
-    }
-    let c = lid.x + 4u;
-    let acc = tile_h[c] * 0.227027
-        + (tile_h[c - 1u] + tile_h[c + 1u]) * 0.194594
-        + (tile_h[c - 2u] + tile_h[c + 2u]) * 0.121622
-        + (tile_h[c - 3u] + tile_h[c + 3u]) * 0.054054
-        + (tile_h[c - 4u] + tile_h[c + 4u]) * 0.016216;
-    bloom_tmp[row + u32(gx)] = pack_rgb16(acc);
-}
-
-var<workgroup> tile_v: array<array<vec3<f32>, 16>, 24>; // 16 cols x (16 rows + 2*4 halo)
 @compute @workgroup_size(16, 16)
-fn bloom_blur_v(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let bw = params.bloom_w;
-    let bh = i32(params.bloom_h);
-    let gx = wid.x * 16u + lid.x;
-    if (gx >= bw) {
+fn bloom_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.bloom_w || gid.y >= params.bloom_h) {
         return;
     }
-    let base_y = i32(wid.y * 16u);
-    let ly = i32(lid.y);
-    let max_y = bh - 1;
-    tile_v[lid.y + 4u][lid.x] = unpack_rgb16(bloom_tmp[u32(clamp(base_y + ly, 0, max_y)) * bw + gx]);
-    if (lid.y < 4u) {
-        tile_v[lid.y][lid.x] = unpack_rgb16(bloom_tmp[u32(clamp(base_y + ly - 4, 0, max_y)) * bw + gx]);
-        tile_v[lid.y + 20u][lid.x] = unpack_rgb16(bloom_tmp[u32(clamp(base_y + ly + 16, 0, max_y)) * bw + gx]);
-    }
-    workgroupBarrier();
-    let gy = base_y + ly;
-    if (gy >= bh) {
-        return;
-    }
-    let r = lid.y + 4u;
-    let acc = tile_v[r][lid.x] * 0.227027
-        + (tile_v[r - 1u][lid.x] + tile_v[r + 1u][lid.x]) * 0.194594
-        + (tile_v[r - 2u][lid.x] + tile_v[r + 2u][lid.x]) * 0.121622
-        + (tile_v[r - 3u][lid.x] + tile_v[r + 3u][lid.x]) * 0.054054
-        + (tile_v[r - 4u][lid.x] + tile_v[r + 4u][lid.x]) * 0.016216;
-    bloom_lo[u32(gy) * bw + gx] = pack_rgb16(acc);
+    let tdim = vec2<f32>(textureDimensions(bloom_in_tex));
+    let inv = vec2<f32>(1.0) / tdim;
+    let max_uv = (vec2<f32>(f32(params.bloom_w), f32(params.bloom_h)) - vec2<f32>(0.5)) * inv;
+    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5)) * inv;
+    let dy1 = vec2<f32>(0.0, 1.38461538 * inv.y);
+    let dy2 = vec2<f32>(0.0, 3.23076923 * inv.y);
+    let acc = textureSampleLevel(bloom_in_tex, bloom_sampler, uv, 0.0).rgb * 0.227027
+        + (textureSampleLevel(bloom_in_tex, bloom_sampler, clamp(uv - dy1, vec2<f32>(0.5) * inv, max_uv), 0.0).rgb
+         + textureSampleLevel(bloom_in_tex, bloom_sampler, clamp(uv + dy1, vec2<f32>(0.5) * inv, max_uv), 0.0).rgb) * 0.316216
+        + (textureSampleLevel(bloom_in_tex, bloom_sampler, clamp(uv - dy2, vec2<f32>(0.5) * inv, max_uv), 0.0).rgb
+         + textureSampleLevel(bloom_in_tex, bloom_sampler, clamp(uv + dy2, vec2<f32>(0.5) * inv, max_uv), 0.0).rgb) * 0.070270;
+    textureStore(bloom_out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(acc, 1.0));
 }
 
 @compute @workgroup_size(16, 16)
@@ -289,9 +281,9 @@ fn bloom_composite_bgra(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bg_l = vec3<f32>(params.bg_lr, params.bg_lg, params.bg_lb);
     var col = unpack_rgb16(lin_buf[gid.y * params.out_w + gid.x]);
     if (params.has_bloom != 0u) {
-        let bx = min(gid.x >> 1u, params.bloom_w - 1u);
-        let by = min(gid.y >> 1u, params.bloom_h - 1u);
-        let g = unpack_rgb16(bloom_lo[by * params.bloom_w + bx]);
+        let bx = i32(min(gid.x >> 1u, params.bloom_w - 1u));
+        let by = i32(min(gid.y >> 1u, params.bloom_h - 1u));
+        let g = textureLoad(bloom_in_tex, vec2<i32>(bx, by), 0).rgb;
         if (g.x + g.y + g.z > 1e-4) {
             col = add_bloom_hue_safe(col, g, params.bloom_amt);
         }

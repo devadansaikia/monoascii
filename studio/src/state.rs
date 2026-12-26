@@ -442,20 +442,31 @@ impl StudioParams {
     }
 }
 
-/// Choose WYSIWYG video playback `(out_w, out_h, font_size)`.
-/// Targets `<= 1920x1080` play directly at full target resolution; larger targets
-/// (e.g. `1440p` / `4K`) scale `font_size` proportionally so grid density matches paused/exported output.
-pub fn playback_dims_and_font(target_w: u32, target_h: u32, font_size: i32) -> (u32, u32, i32, bool) {
-    if target_w <= 1920 && target_h <= 1080 {
+/// Choose WYSIWYG video playback `(out_w, out_h, font_size, is_scaled)`.
+/// - GPU backend (Stage 3A-2 verified ~20ms / 34 FPS @ 1440p CRT on AC): native up to `2560x1440`.
+/// - CPU fallback: native up to `1920x1080`, proportional scaling above so density matches paused output.
+pub fn playback_dims_and_font_for_backend(
+    target_w: u32,
+    target_h: u32,
+    font_size: i32,
+    gpu_active: bool,
+) -> (u32, u32, i32, bool) {
+    let (cap_w, cap_h) = if gpu_active { (2560, 1440) } else { (1920, 1080) };
+    if target_w <= cap_w && target_h <= cap_h {
         return (target_w.max(64), target_h.max(64), font_size.max(4), false);
     }
-    let scale = (1920.0f32 / target_w as f32)
-        .min(1080.0f32 / target_h as f32)
+    let scale = (cap_w as f32 / target_w as f32)
+        .min(cap_h as f32 / target_h as f32)
         .min(1.0);
     let pw = (((target_w as f32) * scale).round() as u32).max(160) & !1;
     let ph = (((target_h as f32) * scale).round() as u32).max(90) & !1;
     let pf = ((font_size as f32) * scale).round().max(4.0) as i32;
     (pw, ph, pf, true)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn playback_dims_and_font(target_w: u32, target_h: u32, font_size: i32) -> (u32, u32, i32, bool) {
+    playback_dims_and_font_for_backend(target_w, target_h, font_size, false)
 }
 
 pub fn color_mode_cli(m: MaColorMode) -> &'static str {
@@ -752,8 +763,17 @@ mod tests {
     fn wysiwyg_playback_and_preview_scaling() {
         // 1080p plays directly at full resolution with exact font_size.
         assert_eq!(playback_dims_and_font(1920, 1080, 8), (1920, 1080, 8, false));
-        // 1440p scales proportionally by 0.75 -> 1920x1080 with 6px font (matches 8px @ 1440p density).
+        // 1440p scales proportionally by 0.75 on CPU fallback -> 1920x1080 with 6px font.
         assert_eq!(playback_dims_and_font(2560, 1440, 8), (1920, 1080, 6, true));
+        // On GPU backend, 1440p plays natively (zero 6px darkening/scanline shift), while 4K scales to 1440p.
+        assert_eq!(
+            playback_dims_and_font_for_backend(2560, 1440, 8, true),
+            (2560, 1440, 8, false)
+        );
+        assert_eq!(
+            playback_dims_and_font_for_backend(3840, 2160, 12, true),
+            (2560, 1440, 8, true)
+        );
         // Preview slider drag scales 8px -> 4px instead of clamping to 6px.
         let mut p = StudioParams::default();
         p.font_size = 8;

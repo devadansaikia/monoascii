@@ -3211,6 +3211,26 @@ MaError ma_session_prepare_grid(MaSession *sess, const MaImage *src, const MaCon
     return session_render_inner(sess, src, cfg, false, fast_match, NULL, NULL, NULL, NULL, out);
 }
 
+MaError ma_session_get_atlas(MaSession *sess, const MaConfig *cfg, int out_w, MaAtlasInfo *out) {
+    if (!sess || !cfg || !out) return MA_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    int w = out_w;
+    if (w <= 0) {
+        int dw = 1920, dh = 1080;
+        ma_detect_screen_size(&dw, &dh);
+        w = dw;
+    }
+    MaError err = MA_OK;
+    if (!session_ensure_atlas(sess, cfg, w, &err)) return err;
+    out->atlas_gen = sess->atlas_gen;
+    out->cell_w = sess->atlas.cell_w;
+    out->cell_h = sess->atlas.cell_h;
+    out->glyph_count = sess->atlas.count;
+    out->glyphs = sess->atlas.glyphs;
+    out->zone_weights_t = sess->atlas.zone_weights_t;
+    return MA_OK;
+}
+
 MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
                          MaImage *out, MaStats *stats) {
     if (!src || !src->rgba || src->width <= 0 || src->height <= 0 || !cfg || !out) {

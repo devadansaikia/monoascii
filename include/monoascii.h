@@ -328,6 +328,17 @@ typedef struct {
 MaError ma_session_prepare_grid(MaSession *sess, const MaImage *src, const MaConfig *cfg,
                                 bool fast_match, MaPreparedFrame *out);
 
+typedef struct {
+    uint64_t atlas_gen;
+    int cell_w;
+    int cell_h;
+    int glyph_count;
+    const MaGlyph *glyphs;
+    const float *zone_weights_t; /* cell_w * cell_h * 16 floats (12 zone weights + 4 pad) */
+} MaAtlasInfo;
+
+MaError ma_session_get_atlas(MaSession *sess, const MaConfig *cfg, int out_w, MaAtlasInfo *out);
+
 bool ma_is_video_path(const char *path);
 MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
                          MaImage *out, MaStats *stats);
