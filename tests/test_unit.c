@@ -600,6 +600,48 @@ static void test_color_modes_and_rgb_sampling(void) {
     unlink(out_ansi);
 }
 
+static void test_editorial_preset_and_overrides(void) {
+    MaConfig cfg;
+    ma_config_default(&cfg);
+    assert(ma_apply_preset(&cfg, "editorial"));
+    assert(cfg.font_size == 14);
+    assert(cfg.charset == MA_CHARSET_EDITORIAL);
+    assert(fabsf(cfg.line_height - 0.92f) < 1e-4f);
+    assert(cfg.color_mode == MA_COLOR_MASK);
+    assert(fabsf(cfg.bloom - 0.25f) < 1e-4f);
+    assert(cfg.font_name == NULL);
+
+    /* Case-insensitive preset name */
+    MaConfig cfg_ci;
+    ma_config_default(&cfg_ci);
+    assert(ma_apply_preset(&cfg_ci, "EDITORIAL"));
+    assert(cfg_ci.font_size == 14 && cfg_ci.color_mode == MA_COLOR_MASK);
+
+    /* Explicit overrides cleanly replace editorial preset defaults */
+    cfg.font_size = 16;
+    cfg.color_mode = MA_COLOR_VIVID;
+    cfg.bloom = 0.0f;
+    cfg.charset = MA_CHARSET_MINIMAL;
+    cfg.line_height = 1.0f;
+    cfg.font_name = "Hack";
+    assert(cfg.font_size == 16);
+    assert(cfg.color_mode == MA_COLOR_VIVID);
+    assert(cfg.bloom == 0.0f);
+    assert(cfg.charset == MA_CHARSET_MINIMAL);
+    assert(fabsf(cfg.line_height - 1.0f) < 1e-4f);
+    assert(strcmp(cfg.font_name, "Hack") == 0);
+
+    /* Verify fine preset remains untouched */
+    MaConfig cfg_fine;
+    ma_config_default(&cfg_fine);
+    assert(ma_apply_preset(&cfg_fine, "fine"));
+    assert(cfg_fine.font_size == 8);
+    assert(cfg_fine.charset == MA_CHARSET_STANDARD);
+    assert(fabsf(cfg_fine.line_height - 0.88f) < 1e-4f);
+    assert(cfg_fine.color_mode == MA_COLOR_NONE);
+    assert(cfg_fine.bloom == 0.0f);
+}
+
 int main(void) {
     printf("Running monoascii unit tests...\n");
     RUN_TEST(test_config_and_themes);
@@ -612,6 +654,7 @@ int main(void) {
     RUN_TEST(test_light_backdrop_vs_bright_photo_auto);
     RUN_TEST(test_video_pipeline_and_temporal_lock);
     RUN_TEST(test_color_modes_and_rgb_sampling);
+    RUN_TEST(test_editorial_preset_and_overrides);
     printf("All %d unit tests passed.\n", g_pass);
     return 0;
 }

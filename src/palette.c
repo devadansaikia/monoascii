@@ -232,6 +232,14 @@ bool ma_apply_preset(MaConfig *cfg, const char *preset_name) {
         cfg->edge_focus = 0.72f;
         return true;
     }
+    if (strcasecmp(preset_name, "editorial") == 0) {
+        cfg->font_size = 14;
+        cfg->charset = MA_CHARSET_EDITORIAL;
+        cfg->line_height = 0.92f;
+        cfg->color_mode = MA_COLOR_MASK;
+        cfg->bloom = 0.25f;
+        return true;
+    }
     return false;
 }
 
@@ -243,7 +251,8 @@ const char *ma_preset_help(void) {
         "  bold       Graphic 12px poster typography with minimal charset\n"
         "  etching    Directional 8px edge line-art for manga, sketches, architecture\n"
         "  crt        Monochrome P31 phosphor green (9px) with bloom & vignette\n"
-        "  print      Archival dark ink on warm paper (9px) with subtle micro-grain";
+        "  print      Archival dark ink on warm paper (9px) with subtle micro-grain\n"
+        "  editorial  14px editorial charset with mask color & subtle bloom (0.25)";
 }
 
 static size_t decode_utf8(const char *s, uint32_t *cp) {

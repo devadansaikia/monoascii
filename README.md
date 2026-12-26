@@ -12,6 +12,7 @@ A very lightweight local C99 engine that turns any wallpaper into high-quality m
   - Edge-aware serpentine Floyd-Steinberg dithering + Interleaved Gradient Noise micro-stippling + smooth-region isotropy preference (eliminates banding and letter-soup artifacts in smooth skies and gradients).
   - True character opacity shading (`--floor`) paired with pure-black shadow preservation (`--black-floor`) and Weber-contrast + DoG outline priority (`--edge-focus`, `--edge-boost`).
   - Automatic light-paper ink detection (`--mode auto`) so manga/ink sketches render cleanly on dark or light backgrounds without white-block blowout.
+- **Optional color & glow**: `--color none` (default monochrome fast path), `--color vivid` (peak-normalized per-cell color with no double-darkening), and `--color mask` (per-pixel source RGB stenciled through glyph alpha), paired with tunable `--color-sat` and half-res hue-preserving `--bloom` (parallelized on video).
 - **Multiple exports**: `.png` (default), `.jpg`, `.webp`, `.svg`, `.txt`, `.ansi`, `.ppm`, plus `--preview` in terminal and `--batch` directory conversion.
 - **Auto screen resolution**: Reads primary connected display from `/sys/class/drm` (or specify `--size WxH`).
 
@@ -41,6 +42,16 @@ monoascii input.png wallpaper.png --preset etching
 # Monochrome CRT phosphor green or archival paper print
 monoascii input.jpg crt.png --preset crt
 monoascii input.jpg print.png --preset print
+
+# Editorial color preset (14px, editorial charset, line-height 0.92, --color mask, --bloom 0.25)
+monoascii input.jpg editorial.png --preset editorial
+
+# Override any preset default with explicit flags (e.g. vivid color, larger grid, no bloom)
+monoascii input.jpg custom.png --preset editorial --font-size 16 --color vivid --bloom 0
+
+# Experimental color modes with optional saturation and hue-preserving glow
+monoascii input.jpg mask.png --color mask --bloom 0.25 --color-sat 1.15
+monoascii input.jpg vivid.png --color vivid --bloom 0.20
 
 # Custom monochrome palette & font
 monoascii input.jpg out.png --fg '#e4e0d8' --bg '#101010' --font "Hack" --font-size 12
