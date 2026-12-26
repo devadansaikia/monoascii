@@ -27,6 +27,10 @@ pub const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/download.svg", include_bytes!("../assets/icons/download.svg")),
     ("icons/import.svg", include_bytes!("../assets/icons/import.svg")),
     ("icons/export.svg", include_bytes!("../assets/icons/export.svg")),
+    ("icons/play.svg", include_bytes!("../assets/icons/play.svg")),
+    ("icons/pause.svg", include_bytes!("../assets/icons/pause.svg")),
+    ("icons/film.svg", include_bytes!("../assets/icons/film.svg")),
+    ("icons/camera.svg", include_bytes!("../assets/icons/camera.svg")),
 ];
 
 impl AssetSource for StudioAssets {

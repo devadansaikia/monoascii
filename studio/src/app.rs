@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use gpui::{
@@ -8,6 +10,9 @@ use gpui::{
     rgb, rgba,
 };
 
+use crate::export::{
+    ExportProgress, VideoExportHandle, VideoExportOptions, VideoFormat, VideoPixFmt, VideoQuality,
+};
 use crate::ffi::{self, MaCharsetPreset, MaColorMode, MaRenderMode};
 use crate::presets::{
     PresetDisplay, PresetFilter, PresetStore, SavedParams, UI_SCALE_DEFAULT, format_import_toast,
@@ -15,7 +20,7 @@ use crate::presets::{
 };
 use crate::state::{
     FontOption, OutputTarget, PresetId, StudioParams, enumerate_mono_fonts, format_cli_command,
-    format_hex,
+    format_hex, format_video_cli_command,
 };
 use crate::ui::checkbox::render_checkbox;
 use crate::ui::looks_panel::{LooksPanelCallbacks, LooksPanelState, render_looks_panel};
@@ -26,6 +31,11 @@ use crate::ui::slider::{
 };
 use crate::ui::text_input::{TextInputProps, TextInputState, render_text_input};
 use crate::ui::tooltip::{icon, make_tooltip};
+use crate::ui::transport::{TransportCallbacks, TransportProps, render_transport_bar};
+use crate::video::{
+    MediaKind, PlaybackFrame, SeekJob, VideoFrameWorker, VideoInfo, VideoPlayer, classify_path,
+    preview_decode_dims, probe_video,
+};
 use crate::worker::{RenderJob, RenderWorker, SourceImage};
 
 /// +5% larger baseline rem size over original 16.0px so `ui_scale = 1.0` ("100%") feels balanced on 15.6" 1080p.
@@ -42,6 +52,29 @@ pub fn resolve_ctrl_k_action(left_panel_open: bool, zen_mode: bool) -> CtrlKActi
         CtrlKAction::FocusLeftSearch
     } else {
         CtrlKAction::OpenPalette
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BareKeyAction {
+    None,
+    CompareHold,
+    TogglePlay,
+}
+
+pub fn resolve_bare_key_action(
+    key: &str,
+    has_video: bool,
+    shortcuts_blocked: bool,
+    has_modifier: bool,
+) -> BareKeyAction {
+    if shortcuts_blocked || has_modifier {
+        return BareKeyAction::None;
+    }
+    match key {
+        "c" => BareKeyAction::CompareHold,
+        "space" if has_video => BareKeyAction::TogglePlay,
+        _ => BareKeyAction::None,
     }
 }
 
@@ -113,6 +146,7 @@ enum Overlay {
     SavePreset,
     RenamePreset { id: String },
     FontPicker,
+    ExportVideo,
 }
 
 fn slider_value_from_saved(id: SliderId, s: &SavedParams) -> f32 {
@@ -261,6 +295,21 @@ pub struct MonoasciiStudio {
     input_path: Option<PathBuf>,
     source: Option<std::sync::Arc<SourceImage>>,
     rendered: Option<std::sync::Arc<RenderImage>>,
+    playback_source_preview: Option<std::sync::Arc<RenderImage>>,
+    video_info: Option<VideoInfo>,
+    video_current_secs: f64,
+    video_playing: bool,
+    video_scrubbing: bool,
+    video_track: SliderTrackRef,
+    video_player: Option<VideoPlayer>,
+    seek_worker: VideoFrameWorker,
+    seek_gen: u64,
+    live_params: Arc<Mutex<StudioParams>>,
+    playback_frame_slot: Arc<Mutex<Option<PlaybackFrame>>>,
+    playback_wake_tx: mpsc::SyncSender<()>,
+    export_opts: VideoExportOptions,
+    export_handle: Option<VideoExportHandle>,
+    export_progress: Option<ExportProgress>,
     cols: i32,
     rows: i32,
     out_w: u32,
@@ -280,7 +329,8 @@ pub struct MonoasciiStudio {
 
     zoom_one_to_one: bool,
     compare_toggle: bool,
-    space_held: bool,
+    compare_held: bool,
+    compare_active: Arc<AtomicBool>,
     pan_offset: Point<Pixels>,
     pan_drag_origin: Option<(Point<Pixels>, Point<Pixels>)>,
 
@@ -316,6 +366,9 @@ pub struct MonoasciiStudio {
 impl MonoasciiStudio {
     pub fn new(initial_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let (worker, rx) = RenderWorker::spawn();
+        let (seek_worker, seek_rx) = VideoFrameWorker::spawn();
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
+        let playback_frame_slot: Arc<Mutex<Option<PlaybackFrame>>> = Arc::new(Mutex::new(None));
         let fonts = enumerate_mono_fonts();
         let store = PresetStore::load_default();
         // Always start every session with both panels open cleanly.
@@ -326,8 +379,10 @@ impl MonoasciiStudio {
         if let Some(ref last) = store.last_state {
             last.apply_to(&mut params, &fonts);
         }
+        let live_params = Arc::new(Mutex::new(params.clone()));
         let focus_handle = cx.focus_handle();
 
+        // Still/paused render worker consumer
         cx.spawn(async move |this, cx| {
             let mut rx = rx;
             loop {
@@ -341,6 +396,9 @@ impl MonoasciiStudio {
                 rx = returned_rx;
                 let Some(out) = next else { break };
                 let ok = this.update(cx, |studio, cx| {
+                    if studio.video_playing {
+                        return;
+                    }
                     if out.generation < studio.render_gen && !out.is_preview {
                         return;
                     }
@@ -367,6 +425,88 @@ impl MonoasciiStudio {
         })
         .detach();
 
+        // Single-frame video seeker consumer
+        cx.spawn(async move |this, cx| {
+            let mut seek_rx = seek_rx;
+            loop {
+                let (next, ret_rx) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let item = seek_rx.recv().ok();
+                        (item, seek_rx)
+                    })
+                    .await;
+                seek_rx = ret_rx;
+                let Some(res) = next else { break };
+                let ok = this.update(cx, |studio, cx| {
+                    if studio.video_playing || res.generation < studio.seek_gen {
+                        return;
+                    }
+                    match res.source {
+                        Ok(src) => {
+                            if let Some(old) = studio.source.replace(Arc::new(src)) {
+                                cx.drop_image(old.preview_image.clone(), None);
+                            }
+                            studio.video_current_secs = res.timestamp_secs;
+                            studio.submit_render(res.preview);
+                        }
+                        Err(err) => studio.show_toast(err, 2600, cx),
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Live playback wakeup consumer (latest-only frame slot)
+        let frame_slot_ui = Arc::clone(&playback_frame_slot);
+        cx.spawn(async move |this, cx| {
+            let mut wake_rx = wake_rx;
+            loop {
+                let (got, ret_rx) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ok = wake_rx.recv().is_ok();
+                        (ok, wake_rx)
+                    })
+                    .await;
+                wake_rx = ret_rx;
+                if !got {
+                    break;
+                }
+                let frame_opt = frame_slot_ui.lock().unwrap().take();
+                let Some(frame) = frame_opt else { continue };
+                let ok = this.update(cx, |studio, cx| {
+                    if !studio.video_playing {
+                        return;
+                    }
+                    if let Some(old) = studio.rendered.replace(frame.rendered) {
+                        cx.drop_image(old, None);
+                    }
+                    if let Some(src_prev) = frame.source_preview
+                        && let Some(old_src) = studio.playback_source_preview.replace(src_prev)
+                    {
+                        cx.drop_image(old_src, None);
+                    }
+                    studio.video_current_secs = frame.timestamp_secs;
+                    studio.cols = frame.cols;
+                    studio.rows = frame.rows;
+                    studio.out_w = frame.out_w;
+                    studio.out_h = frame.out_h;
+                    studio.render_ms = frame.render_ms;
+                    studio.is_preview = frame.is_preview;
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let mut studio = Self {
             focus_handle,
             worker,
@@ -377,6 +517,21 @@ impl MonoasciiStudio {
             input_path: None,
             source: None,
             rendered: None,
+            playback_source_preview: None,
+            video_info: None,
+            video_current_secs: 0.0,
+            video_playing: false,
+            video_scrubbing: false,
+            video_track: SliderTrackRef::default(),
+            video_player: None,
+            seek_worker,
+            seek_gen: 0,
+            live_params,
+            playback_frame_slot,
+            playback_wake_tx: wake_tx,
+            export_opts: VideoExportOptions::default(),
+            export_handle: None,
+            export_progress: None,
             cols: 0,
             rows: 0,
             out_w: 1920,
@@ -394,7 +549,8 @@ impl MonoasciiStudio {
             toast_gen: 0,
             zoom_one_to_one: false,
             compare_toggle: false,
-            space_held: false,
+            compare_held: false,
+            compare_active: Arc::new(AtomicBool::new(false)),
             pan_offset: Point::default(),
             pan_drag_origin: None,
             left_panel_open,
@@ -424,7 +580,7 @@ impl MonoasciiStudio {
         };
 
         if let Some(path) = initial_path {
-            studio.load_image(path, cx);
+            studio.open_media_path(path, cx);
         }
         studio
     }
@@ -500,7 +656,7 @@ impl MonoasciiStudio {
     fn close_overlay_and_inputs(&mut self) {
         self.overlay = Overlay::None;
         self.focused_input = FocusedInput::None;
-        self.space_held = false;
+        self.compare_held = false;
     }
 
     fn open_look_picker(&mut self, cx: &mut Context<Self>) {
@@ -508,7 +664,7 @@ impl MonoasciiStudio {
         self.picker_search.clear();
         self.picker_highlight = 0;
         self.focused_input = FocusedInput::PickerSearch;
-        self.space_held = false;
+        self.compare_held = false;
         cx.notify();
     }
 
@@ -517,7 +673,7 @@ impl MonoasciiStudio {
         self.save_name_input.clear();
         self.save_pin_to_grid = true;
         self.focused_input = FocusedInput::SaveName;
-        self.space_held = false;
+        self.compare_held = false;
         cx.notify();
     }
 
@@ -529,7 +685,7 @@ impl MonoasciiStudio {
         self.overlay = Overlay::RenamePreset { id };
         self.rename_name_input.set(&cur_name, true);
         self.focused_input = FocusedInput::RenameName;
-        self.space_held = false;
+        self.compare_held = false;
         cx.notify();
     }
 
@@ -538,8 +694,228 @@ impl MonoasciiStudio {
         self.font_search.clear();
         self.font_highlight = self.params.font_index;
         self.focused_input = FocusedInput::FontSearch;
-        self.space_held = false;
+        self.compare_held = false;
         cx.notify();
+    }
+
+    fn open_export_video_modal(&mut self, cx: &mut Context<Self>) {
+        if self.video_info.is_none() || self.export_handle.is_some() {
+            return;
+        }
+        self.overlay = Overlay::ExportVideo;
+        self.focused_input = FocusedInput::None;
+        self.compare_held = false;
+        cx.notify();
+    }
+
+    fn stop_playback_silent(&mut self) {
+        if let Some(mut p) = self.video_player.take() {
+            p.stop();
+        }
+        self.video_playing = false;
+        self.playback_frame_slot.lock().unwrap().take();
+        self.playback_source_preview = None;
+    }
+
+    fn sync_live_params(&self) {
+        *self.live_params.lock().unwrap() = self.params.clone();
+    }
+
+    fn request_video_seek(&mut self, timestamp_secs: f64, preview: bool) {
+        let (Some(path), Some(info)) = (self.input_path.clone(), self.video_info.clone()) else {
+            return;
+        };
+        let (tw, th) = self.params.output.dimensions(info.width, info.height);
+        let (dw, dh) = if preview {
+            preview_decode_dims(&info, tw, th)
+        } else {
+            (info.width.max(2) & !1, info.height.max(2) & !1)
+        };
+        self.seek_gen = self.seek_gen.wrapping_add(1);
+        self.seek_worker.submit(SeekJob {
+            generation: self.seek_gen,
+            path,
+            info,
+            timestamp_secs,
+            decode_w: dw,
+            decode_h: dh,
+            preview,
+        });
+    }
+
+    fn toggle_video_playback(&mut self, cx: &mut Context<Self>) {
+        let (Some(path), Some(info)) = (self.input_path.clone(), self.video_info.clone()) else {
+            return;
+        };
+        if self.video_playing {
+            self.stop_playback_silent();
+            self.request_video_seek(self.video_current_secs, false);
+            cx.notify();
+            return;
+        }
+        self.sync_live_params();
+        self.compare_active
+            .store(self.compare_toggle || self.compare_held, Ordering::Release);
+        self.video_playing = true;
+        let player = VideoPlayer::start(
+            path,
+            info,
+            self.video_current_secs,
+            Arc::clone(&self.live_params),
+            Arc::clone(&self.compare_active),
+            Arc::clone(&self.playback_frame_slot),
+            self.playback_wake_tx.clone(),
+        );
+        self.video_player = Some(player);
+        cx.notify();
+    }
+
+    fn open_media_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match classify_path(&path) {
+            Some(MediaKind::PresetJson) => self.import_presets_from_path(path, cx),
+            Some(MediaKind::Video) => self.load_video(path, cx),
+            Some(MediaKind::Image) | None => self.load_image(path, cx),
+        }
+    }
+
+    fn load_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.stop_playback_silent();
+        let display_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video")
+            .to_string();
+        self.status_msg = Some(format!("Probing {display_name}..."));
+        cx.notify();
+
+        let p_bg = path.clone();
+        cx.spawn(async move |this, cx| {
+            let probed = cx
+                .background_executor()
+                .spawn(async move { probe_video(&p_bg) })
+                .await;
+            let _ = this.update(cx, |s, cx| match probed {
+                Ok(info) => {
+                    s.input_path = Some(path);
+                    s.video_info = Some(info);
+                    s.video_current_secs = 0.0;
+                    s.pan_offset = Point::default();
+                    s.status_msg = None;
+                    s.request_video_seek(0.0, false);
+                    cx.notify();
+                }
+                Err(err) => {
+                    s.status_msg = None;
+                    s.show_toast(err, 2800, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_video_export(&mut self, cx: &mut Context<Self>) {
+        let (Some(in_path), Some(info)) = (self.input_path.clone(), self.video_info.clone()) else {
+            return;
+        };
+        if self.export_handle.is_some() {
+            return;
+        }
+        let opts = self.export_opts;
+        let ext = opts.format.ext();
+        let default_name = in_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| format!("{s}_ascii.{ext}"))
+            .unwrap_or_else(|| format!("monoascii_wallpaper.{ext}"));
+        let params = self.params.clone();
+        self.close_overlay_and_inputs();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let target = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_file_name(&default_name)
+                        .add_filter("Video", &[ext])
+                        .save_file()
+                })
+                .await;
+            let Some(out_path) = target else { return };
+
+            let started = this.update(cx, |s, cx| {
+                match VideoExportHandle::spawn(
+                    &in_path,
+                    out_path.clone(),
+                    (info.width, info.height),
+                    info.frame_count,
+                    &params,
+                    opts,
+                ) {
+                    Ok(handle) => {
+                        let p_init = handle.progress.lock().unwrap().clone();
+                        s.export_progress = Some(p_init);
+                        s.export_handle = Some(handle);
+                        cx.notify();
+                        true
+                    }
+                    Err(err) => {
+                        s.show_toast(err, 2800, cx);
+                        false
+                    }
+                }
+            });
+            if !matches!(started, Ok(true)) {
+                return;
+            }
+
+            // Poll progress every 100ms until finished or cancelled.
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let done = this.update(cx, |s, cx| {
+                    let Some(ref handle) = s.export_handle else {
+                        return true;
+                    };
+                    let snap = handle.progress.lock().unwrap().clone();
+                    if snap.finished {
+                        let out_name = snap
+                            .output_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("video")
+                            .to_string();
+                        s.export_handle = None;
+                        s.export_progress = None;
+                        if snap.cancelled {
+                            s.show_toast("Export cancelled".to_string(), 1800, cx);
+                        } else if let Some(err) = snap.error {
+                            s.show_toast(format!("Export failed: {err}"), 3000, cx);
+                        } else {
+                            s.show_toast(format!("Exported {out_name}"), 2400, cx);
+                        }
+                        cx.notify();
+                        return true;
+                    }
+                    s.export_progress = Some(snap);
+                    cx.notify();
+                    false
+                });
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn cancel_video_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut handle) = self.export_handle.take() {
+            handle.cancel();
+        }
+        self.export_progress = None;
+        self.show_toast("Export cancelled".to_string(), 1800, cx);
     }
 
     fn apply_preset_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -840,6 +1216,7 @@ impl MonoasciiStudio {
     }
 
     fn load_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.stop_playback_silent();
         let display_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -860,6 +1237,8 @@ impl MonoasciiStudio {
                         cx.drop_image(old_src.preview_image.clone(), None);
                     }
                     s.input_path = Some(path);
+                    s.video_info = None;
+                    s.video_current_secs = 0.0;
                     s.pan_offset = Point::default();
                     s.status_msg = None;
                     s.submit_render(false);
@@ -877,12 +1256,20 @@ impl MonoasciiStudio {
                 .background_executor()
                 .spawn(async move {
                     rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                        .add_filter(
+                            "Images & Videos",
+                            &[
+                                "png", "jpg", "jpeg", "webp", "bmp", "mp4", "mkv", "webm", "mov",
+                                "m4v", "avi", "gif",
+                            ],
+                        )
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
+                        .add_filter("Videos", &["mp4", "mkv", "webm", "mov", "m4v", "avi", "gif"])
                         .pick_file()
                 })
                 .await;
             if let Some(path) = picked {
-                let _ = this.update(cx, |s, cx| s.load_image(path, cx));
+                let _ = this.update(cx, |s, cx| s.open_media_path(path, cx));
             }
         })
         .detach();
@@ -973,8 +1360,20 @@ impl MonoasciiStudio {
     }
 
     fn copy_cli(&mut self, cx: &mut Context<Self>) {
-        let src_dims = self.source.as_ref().map(|s| (s.width, s.height));
-        let cmd = format_cli_command(self.input_path.as_deref(), None, src_dims, &self.params);
+        let cmd = if let (Some(in_path), Some(info)) =
+            (self.input_path.as_deref(), self.video_info.as_ref())
+        {
+            format_video_cli_command(
+                in_path,
+                None,
+                Some((info.width, info.height)),
+                &self.params,
+                self.export_opts,
+            )
+        } else {
+            let src_dims = self.source.as_ref().map(|s| (s.width, s.height));
+            format_cli_command(self.input_path.as_deref(), None, src_dims, &self.params)
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
         self.copied_flash = true;
         self.set_status("Copied CLI command".to_string(), cx);
@@ -991,6 +1390,10 @@ impl MonoasciiStudio {
     }
 
     fn submit_render(&mut self, preview: bool) {
+        self.sync_live_params();
+        if self.video_playing {
+            return;
+        }
         let Some(src) = self.source.clone() else {
             return;
         };
@@ -1164,11 +1567,21 @@ impl MonoasciiStudio {
         self.focused_input = FocusedInput::SliderEdit(id);
         self.slider_edit_input
             .set(&id.raw_edit_string(self.slider_value(id)), true);
-        self.space_held = false;
+        self.compare_held = false;
         cx.notify();
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.video_scrubbing
+            && let Some(ref info) = self.video_info
+            && let Some(ratio) = self.video_track.ratio_for_x(ev.position.x)
+        {
+            let target_t = (ratio as f64) * info.duration_secs.max(0.0);
+            self.video_current_secs = target_t;
+            self.request_video_seek(target_t, true);
+            cx.notify();
+            return;
+        }
         if let Some(id) = self.active_slider {
             if let Some(ratio) = self.tracks.get(id).ratio_for_x(ev.position.x) {
                 let (min, max, step, _) = id.spec();
@@ -1190,6 +1603,11 @@ impl MonoasciiStudio {
     }
 
     fn handle_mouse_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.video_scrubbing {
+            self.video_scrubbing = false;
+            self.request_video_seek(self.video_current_secs, false);
+            cx.notify();
+        }
         if self.active_slider.take().is_some() {
             self.schedule_full_settle(cx);
             cx.notify();
@@ -1224,7 +1642,7 @@ impl MonoasciiStudio {
                 CtrlKAction::FocusLeftSearch => {
                     self.overlay = Overlay::None;
                     self.focused_input = FocusedInput::LookSearch;
-                    self.space_held = false;
+                    self.compare_held = false;
                 }
                 CtrlKAction::OpenPalette => {
                     if self.overlay == Overlay::LookPicker {
@@ -1358,6 +1776,9 @@ impl MonoasciiStudio {
         }
 
         if self.overlay != Overlay::None {
+            if self.overlay == Overlay::ExportVideo && key == "enter" {
+                self.start_video_export(cx);
+            }
             return;
         }
 
@@ -1435,15 +1856,27 @@ impl MonoasciiStudio {
             }
         }
 
-        if key == "space" && !self.shortcuts_blocked() && !self.space_held {
-            self.space_held = true;
-            cx.notify();
+        let has_mod = ctrl || ev.keystroke.modifiers.alt || ev.keystroke.modifiers.platform;
+        match resolve_bare_key_action(key, self.video_info.is_some(), self.shortcuts_blocked(), has_mod) {
+            BareKeyAction::CompareHold => {
+                if !self.compare_held {
+                    self.compare_held = true;
+                    self.compare_active.store(true, Ordering::Release);
+                    cx.notify();
+                }
+            }
+            BareKeyAction::TogglePlay => {
+                self.toggle_video_playback(cx);
+            }
+            BareKeyAction::None => {}
         }
     }
 
     fn handle_key_up(&mut self, ev: &KeyUpEvent, cx: &mut Context<Self>) {
-        if ev.keystroke.key == "space" && self.space_held {
-            self.space_held = false;
+        if ev.keystroke.key == "c" && self.compare_held {
+            self.compare_held = false;
+            self.compare_active
+                .store(self.compare_toggle, Ordering::Release);
             cx.notify();
         }
     }
@@ -1454,10 +1887,30 @@ impl MonoasciiStudio {
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or("No image loaded")
+            .unwrap_or("No media loaded")
             .to_string();
 
-        let telemetry = if self.source.is_some() && self.cols > 0 {
+        let telemetry = if let Some(ref info) = self.video_info {
+            let fps_s = if (info.fps - info.fps.round()).abs() < 0.05 {
+                format!("{:.0}fps", info.fps)
+            } else {
+                format!("{:.2}fps", info.fps)
+            };
+            if self.cols > 0 {
+                format!(
+                    "{}×{}  ·  {}  ·  {:.1}s  ·  {}×{}  ·  {:.0}ms",
+                    info.width,
+                    info.height,
+                    fps_s,
+                    info.duration_secs,
+                    self.cols,
+                    self.rows,
+                    self.render_ms
+                )
+            } else {
+                format!("{}×{}  ·  {}  ·  {:.1}s", info.width, info.height, fps_s, info.duration_secs)
+            }
+        } else if self.source.is_some() && self.cols > 0 {
             format!(
                 "{}×{}  ·  {}×{}  ·  {:.0}ms",
                 self.cols, self.rows, self.out_w, self.out_h, self.render_ms
@@ -1466,7 +1919,7 @@ impl MonoasciiStudio {
             String::new()
         };
 
-        let comparing = self.compare_toggle || self.space_held;
+        let comparing = self.compare_toggle || self.compare_held;
 
         div()
             .h(rems(2.6))
@@ -1570,7 +2023,7 @@ impl MonoasciiStudio {
                             .text_color(rgb(0xf4f4f5))
                             .cursor_pointer()
                             .hover(|h| h.bg(rgb(0x25252c)).border_color(rgb(0x3a3a44)))
-                            .tooltip(make_tooltip("Open image (PNG / JPG / WebP)"))
+                            .tooltip(make_tooltip("Open Image or Video"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
@@ -1689,11 +2142,13 @@ impl MonoasciiStudio {
                     .child(icon_button(
                         "compare-btn",
                         "icons/eye.svg",
-                        "Compare Original · Hold Space",
+                        "Compare Original · Hold C",
                         comparing,
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
                             this.compare_toggle = !this.compare_toggle;
+                            this.compare_active
+                                .store(this.compare_toggle || this.compare_held, Ordering::Release);
                             cx.notify();
                         }),
                     ))
@@ -1726,154 +2181,211 @@ impl MonoasciiStudio {
     }
 
     fn render_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_original = self.compare_toggle || self.space_held;
+        let show_original = self.compare_toggle || self.compare_held;
         let active_img = if show_original {
-            self.source.as_ref().map(|s| s.preview_image.clone())
+            if self.video_playing {
+                self.playback_source_preview
+                    .clone()
+                    .or_else(|| self.source.as_ref().map(|s| s.preview_image.clone()))
+            } else {
+                self.source.as_ref().map(|s| s.preview_image.clone())
+            }
         } else {
             self.rendered.clone()
+        };
+        let show_transport = self.video_info.is_some() && !self.zen_mode;
+        let transport_el = if show_transport
+            && let Some(ref info) = self.video_info
+        {
+            let entity = cx.entity().clone();
+            let ent_play = entity.clone();
+            let ent_scrub = entity.clone();
+            Some(render_transport_bar(
+                TransportProps {
+                    playing: self.video_playing,
+                    current_secs: self.video_current_secs,
+                    duration_secs: info.duration_secs,
+                    scrubbing: self.video_scrubbing,
+                    track: self.video_track.clone(),
+                },
+                TransportCallbacks {
+                    on_toggle_play: Box::new(move |_win, cx| {
+                        ent_play.update(cx, |s, cx| s.toggle_video_playback(cx));
+                    }),
+                    on_scrub_down: Box::new(move |ev, _win, cx| {
+                        ent_scrub.update(cx, |s, cx| {
+                            s.close_overlay_and_inputs();
+                            if s.video_playing {
+                                s.stop_playback_silent();
+                            }
+                            s.video_scrubbing = true;
+                            if let Some(ref vinfo) = s.video_info
+                                && let Some(ratio) = s.video_track.ratio_for_x(ev.position.x)
+                            {
+                                let t = (ratio as f64) * vinfo.duration_secs.max(0.0);
+                                s.video_current_secs = t;
+                                s.request_video_seek(t, true);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                },
+            ))
+        } else {
+            None
         };
 
         div()
             .flex_1()
             .h_full()
             .min_w_0()
-            .relative()
-            .overflow_hidden()
             .bg(rgb(0x09090b))
             .flex()
-            .items_center()
-            .justify_center()
-            .when(self.drop_active, |el| {
-                el.border_2().border_color(rgb(0xe4e4e7))
-            })
-            .when(self.zoom_one_to_one, |el| {
-                el.cursor_grab().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, ev: &MouseDownEvent, _win, _cx| {
-                        this.pan_drag_origin = Some((ev.position, this.pan_offset));
-                    }),
-                )
-            })
-            .child(match active_img {
-                Some(image_arc) => {
-                    if self.zoom_one_to_one {
-                        let sz = image_arc.size(0);
-                        let iw = sz.width.0 as f32;
-                        let ih = sz.height.0 as f32;
-                        div()
-                            .relative()
-                            .left(self.pan_offset.x)
-                            .top(self.pan_offset.y)
-                            .flex_shrink_0()
-                            .child(img(image_arc).w(px(iw)).h(px(ih)))
-                    } else {
-                        div()
-                            .size_full()
-                            .p(rems(0.85))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(img(image_arc).size_full().object_fit(ObjectFit::Contain))
-                    }
-                }
-                None => div()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .overflow_hidden()
+                    .bg(rgb(0x09090b))
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .gap(rems(0.45))
-                    .child(
-                        div()
-                            .text_size(rems(0.95))
-                            .text_color(rgb(0xe4e4e7))
-                            .child("monoascii studio"),
-                    )
-                    .child(
-                        div()
-                            .text_size(rems(0.76))
-                            .text_color(rgb(0x71717a))
-                            .child("Open an image, drop one here, or pass a path via CLI"),
-                    ),
-            })
-            .when(show_original && self.source.is_some(), |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(rems(0.75))
-                        .left(rems(0.75))
-                        .px(rems(0.5))
-                        .py(rems(0.2))
-                        .rounded(px(4.0))
-                        .bg(rgb(0x111114))
-                        .border_1()
-                        .border_color(rgb(0x3f3f49))
-                        .text_size(rems(0.66))
-                        .text_color(rgb(0xf4f4f5))
-                        .child("SOURCE ORIGINAL"),
-                )
-            })
-            .when(self.zen_mode, |el| {
-                el.child(
-                    div()
-                        .id("exit-zen-pill")
-                        .absolute()
-                        .top(rems(0.75))
-                        .right(rems(0.75))
-                        .px(rems(0.55))
-                        .py(rems(0.28))
-                        .rounded(px(999.0))
-                        .bg(rgba(0x141416cc))
-                        .border_1()
-                        .border_color(rgba(0x3f3f46aa))
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.3))
-                        .text_size(rems(0.68))
-                        .text_color(rgb(0xa1a1aa))
-                        .opacity(0.65)
-                        .cursor_pointer()
-                        .hover(|h| h.opacity(1.0).text_color(rgb(0xffffff)).bg(rgb(0x1a1a1f)))
-                        .on_mouse_down(
+                    .justify_center()
+                    .when(self.drop_active, |el| {
+                        el.border_2().border_color(rgb(0xe4e4e7))
+                    })
+                    .when(self.zoom_one_to_one, |el| {
+                        el.cursor_grab().on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _ev, _win, cx| {
-                                cx.stop_propagation();
-                                this.zen_mode = false;
-                                cx.notify();
+                            cx.listener(|this, ev: &MouseDownEvent, _win, _cx| {
+                                this.pan_drag_origin = Some((ev.position, this.pan_offset));
                             }),
                         )
-                        .child(icon("icons/minimize.svg", 0.78, rgb(0xd4d4d8)))
-                        .child("Exit Zen · Ctrl+\\"),
-                )
-            })
-            .when(self.toast_msg.is_some() || self.zoom_badge.is_some(), |el| {
-                let text = self
-                    .toast_msg
-                    .clone()
-                    .or_else(|| self.zoom_badge.clone())
-                    .unwrap_or_default();
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom(rems(0.85))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(
+                    })
+                    .child(match active_img {
+                        Some(image_arc) => {
+                            if self.zoom_one_to_one {
+                                let sz = image_arc.size(0);
+                                let iw = sz.width.0 as f32;
+                                let ih = sz.height.0 as f32;
+                                div()
+                                    .relative()
+                                    .left(self.pan_offset.x)
+                                    .top(self.pan_offset.y)
+                                    .flex_shrink_0()
+                                    .child(img(image_arc).w(px(iw)).h(px(ih)))
+                            } else {
+                                div()
+                                    .size_full()
+                                    .p(rems(0.85))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(img(image_arc).size_full().object_fit(ObjectFit::Contain))
+                            }
+                        }
+                        None => div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(rems(0.45))
+                            .child(
+                                div()
+                                    .text_size(rems(0.95))
+                                    .text_color(rgb(0xe4e4e7))
+                                    .child("monoascii studio"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.76))
+                                    .text_color(rgb(0x71717a))
+                                    .child("Open an image or video, drop one here, or pass a path via CLI"),
+                            ),
+                    })
+                    .when(show_original && (self.source.is_some() || self.playback_source_preview.is_some()), |el| {
+                        el.child(
                             div()
-                                .px(rems(0.7))
+                                .absolute()
+                                .top(rems(0.75))
+                                .left(rems(0.75))
+                                .px(rems(0.5))
+                                .py(rems(0.2))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x111114))
+                                .border_1()
+                                .border_color(rgb(0x3f3f49))
+                                .text_size(rems(0.66))
+                                .text_color(rgb(0xf4f4f5))
+                                .child("SOURCE ORIGINAL"),
+                        )
+                    })
+                    .when(self.zen_mode, |el| {
+                        el.child(
+                            div()
+                                .id("exit-zen-pill")
+                                .absolute()
+                                .top(rems(0.75))
+                                .right(rems(0.75))
+                                .px(rems(0.55))
                                 .py(rems(0.28))
                                 .rounded(px(999.0))
-                                .bg(rgba(0x141416eb))
+                                .bg(rgba(0x141416cc))
                                 .border_1()
-                                .border_color(rgb(0x3f3f46))
-                                .shadow_md()
-                                .text_size(rems(0.70))
-                                .font_family("monospace")
-                                .text_color(rgb(0xf4f4f5))
-                                .child(text),
-                        ),
-                )
-            })
+                                .border_color(rgba(0x3f3f46aa))
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.3))
+                                .text_size(rems(0.68))
+                                .text_color(rgb(0xa1a1aa))
+                                .opacity(0.65)
+                                .cursor_pointer()
+                                .hover(|h| h.opacity(1.0).text_color(rgb(0xffffff)).bg(rgb(0x1a1a1f)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.zen_mode = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icon("icons/minimize.svg", 0.78, rgb(0xd4d4d8)))
+                                .child("Exit Zen · Ctrl+\\"),
+                        )
+                    })
+                    .when(self.toast_msg.is_some() || self.zoom_badge.is_some(), |el| {
+                        let text = self
+                            .toast_msg
+                            .clone()
+                            .or_else(|| self.zoom_badge.clone())
+                            .unwrap_or_default();
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(rems(0.85))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px(rems(0.7))
+                                        .py(rems(0.28))
+                                        .rounded(px(999.0))
+                                        .bg(rgba(0x141416eb))
+                                        .border_1()
+                                        .border_color(rgb(0x3f3f46))
+                                        .shadow_md()
+                                        .text_size(rems(0.70))
+                                        .font_family("monospace")
+                                        .text_color(rgb(0xf4f4f5))
+                                        .child(text),
+                                ),
+                        )
+                    }),
+            )
+            .when_some(transport_el, |el, bar| el.child(bar))
     }
 
     fn make_slider_el(
@@ -2289,13 +2801,77 @@ impl MonoasciiStudio {
                     .flex()
                     .flex_col()
                     .gap(rems(0.45))
-                    .when_some(self.status_msg.clone(), |el, msg| {
+                    .when_some(self.export_progress.clone(), |el, ep| {
+                        let frac = ep.fraction().unwrap_or(0.0);
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.28))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(rems(0.35))
+                                        .child(
+                                            div()
+                                                .text_size(rems(0.68))
+                                                .font_family("monospace")
+                                                .text_color(rgb(0xd4d4d8))
+                                                .truncate()
+                                                .child(ep.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cancel-video-export-btn")
+                                                .px(rems(0.38))
+                                                .py(rems(0.1))
+                                                .rounded(px(3.0))
+                                                .bg(rgb(0x231a1a))
+                                                .border_1()
+                                                .border_color(rgb(0x4f2a2a))
+                                                .text_size(rems(0.66))
+                                                .text_color(rgb(0xf87171))
+                                                .cursor_pointer()
+                                                .hover(|h| h.bg(rgb(0x332020)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _win, cx| {
+                                                        cx.stop_propagation();
+                                                        this.cancel_video_export(cx);
+                                                    }),
+                                                )
+                                                .child("Cancel"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(3.0))
+                                        .rounded(px(2.0))
+                                        .bg(rgb(0x26262d))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .rounded(px(2.0))
+                                                .bg(rgb(0xf4f4f5))
+                                                .w(gpui::relative(if ep.fraction().is_some() {
+                                                    frac
+                                                } else {
+                                                    0.35
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(self.export_progress.is_none() && self.status_msg.is_some(), |el| {
                         el.child(
                             div()
                                 .text_size(rems(0.70))
                                 .text_color(rgb(0xa1a1aa))
                                 .truncate()
-                                .child(msg),
+                                .child(self.status_msg.clone().unwrap_or_default()),
                         )
                     })
                     .child(render_segmented(
@@ -2323,7 +2899,7 @@ impl MonoasciiStudio {
                     .child(
                         div()
                             .flex()
-                            .gap(rems(0.42))
+                            .gap(rems(0.36))
                             .child(
                                 div()
                                     .flex_1()
@@ -2366,38 +2942,102 @@ impl MonoasciiStudio {
                                         "Copy CLI"
                                     }),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(rems(1.95))
-                                    .rounded(px(5.0))
-                                    .bg(if self.exporting {
-                                        rgb(0xa1a1aa)
-                                    } else {
-                                        rgb(0xf4f4f5)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(rems(0.35))
-                                    .text_size(rems(0.76))
-                                    .text_color(rgb(0x09090b))
-                                    .cursor_pointer()
-                                    .hover(|h| h.bg(rgb(0xffffff)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _win, cx| {
-                                            cx.stop_propagation();
-                                            this.export_png(cx);
+                            .when(self.video_info.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .h(rems(1.95))
+                                        .rounded(px(5.0))
+                                        .bg(if self.export_handle.is_some() {
+                                            rgb(0xa1a1aa)
+                                        } else {
+                                            rgb(0xf4f4f5)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(rems(0.32))
+                                        .text_size(rems(0.74))
+                                        .text_color(rgb(0x09090b))
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(rgb(0xffffff)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                this.open_export_video_modal(cx);
+                                            }),
+                                        )
+                                        .child(icon("icons/film.svg", 0.84, rgb(0x09090b)))
+                                        .child(if self.export_handle.is_some() {
+                                            "Exporting..."
+                                        } else {
+                                            "Export Video"
                                         }),
-                                    )
-                                    .child(icon("icons/download.svg", 0.85, rgb(0x09090b)))
-                                    .child(if self.exporting {
-                                        "Exporting..."
-                                    } else {
-                                        "Export PNG"
-                                    }),
-                            ),
+                                )
+                                .child(
+                                    div()
+                                        .id("snapshot-frame-png-btn")
+                                        .w(rems(1.95))
+                                        .h(rems(1.95))
+                                        .flex_shrink_0()
+                                        .rounded(px(5.0))
+                                        .bg(rgb(0x1a1a1f))
+                                        .border_1()
+                                        .border_color(rgb(0x2a2a32))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(rgb(0x25252d)).border_color(rgb(0x3a3a44)))
+                                        .tooltip(make_tooltip("Save Current Frame as PNG"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                if this.video_playing {
+                                                    this.stop_playback_silent();
+                                                }
+                                                this.export_png(cx);
+                                            }),
+                                        )
+                                        .child(icon("icons/camera.svg", 0.86, rgb(0xe4e4e7))),
+                                )
+                            })
+                            .when(self.video_info.is_none(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .h(rems(1.95))
+                                        .rounded(px(5.0))
+                                        .bg(if self.exporting {
+                                            rgb(0xa1a1aa)
+                                        } else {
+                                            rgb(0xf4f4f5)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(rems(0.35))
+                                        .text_size(rems(0.76))
+                                        .text_color(rgb(0x09090b))
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(rgb(0xffffff)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                this.export_png(cx);
+                                            }),
+                                        )
+                                        .child(icon("icons/download.svg", 0.85, rgb(0x09090b)))
+                                        .child(if self.exporting {
+                                            "Exporting..."
+                                        } else {
+                                            "Export PNG"
+                                        }),
+                                )
+                            }),
                     ),
             )
     }
@@ -2681,6 +3321,226 @@ impl MonoasciiStudio {
                                     },
                                 ))
                                 .child(list),
+                        )
+                        .into_any_element(),
+                )
+            }
+            // Centered tight-height Export Video modal (strictly real monoascii CLI flags)
+            Overlay::ExportVideo => {
+                let Some(ref info) = self.video_info else {
+                    return None;
+                };
+                let (tw, th) = self.params.output.dimensions(info.width, info.height);
+                let fps_s = if (info.fps - info.fps.round()).abs() < 0.05 {
+                    format!("{:.0}", info.fps)
+                } else {
+                    format!("{:.2}", info.fps)
+                };
+                let has_audio = info.has_audio;
+                let webm = self.export_opts.format == VideoFormat::Webm;
+                let ent_bg = entity.clone();
+                let ent_fmt = entity.clone();
+                let ent_q = entity.clone();
+                let ent_pf = entity.clone();
+                let ent_chk = entity.clone();
+                let ent_cancel = entity.clone();
+                let ent_go = entity.clone();
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000088))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, move |_ev, _win, cx| {
+                            cx.stop_propagation();
+                            ent_bg.update(cx, |s, cx| {
+                                s.close_overlay_and_inputs();
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(rems(22.5))
+                                .p(rems(1.05))
+                                .rounded(px(8.0))
+                                .bg(rgb(0x141416))
+                                .border_1()
+                                .border_color(rgb(0x3f3f46))
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.68))
+                                .on_mouse_down(MouseButton::Left, |_ev, _win, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(rems(0.4))
+                                                .child(icon("icons/film.svg", 0.9, rgb(0xe4e4e7)))
+                                                .child(
+                                                    div()
+                                                        .text_size(rems(0.86))
+                                                        .text_color(rgb(0xf4f4f5))
+                                                        .child("Export Video"),
+                                                ),
+                                        )
+                                        .child(icon_button_small(
+                                            "close-export-video-modal",
+                                            "icons/x.svg",
+                                            "Close · Esc",
+                                            false,
+                                            cx.listener(|this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                this.close_overlay_and_inputs();
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .child(render_segmented(
+                                    "Format",
+                                    &[
+                                        (VideoFormat::Mp4, "MP4"),
+                                        (VideoFormat::Mkv, "MKV"),
+                                        (VideoFormat::Webm, "WebM"),
+                                        (VideoFormat::Mov, "MOV"),
+                                    ],
+                                    self.export_opts.format,
+                                    move |fmt, cx| {
+                                        ent_fmt.update(cx, |s, cx| {
+                                            s.export_opts.format = fmt;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(render_segmented(
+                                    "Quality (CRF)",
+                                    &[
+                                        (VideoQuality::Crisp, "Crisp 24"),
+                                        (VideoQuality::Balanced, "Balanced 31"),
+                                        (VideoQuality::Small, "Small 36"),
+                                    ],
+                                    self.export_opts.quality,
+                                    move |q, cx| {
+                                        ent_q.update(cx, |s, cx| {
+                                            s.export_opts.quality = q;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(render_segmented(
+                                    "Chroma",
+                                    &[
+                                        (VideoPixFmt::Yuv420p, "yuv420p"),
+                                        (VideoPixFmt::Yuv444p, "yuv444p"),
+                                    ],
+                                    self.export_opts.pix_fmt,
+                                    move |pf, cx| {
+                                        ent_pf.update(cx, |s, cx| {
+                                            s.export_opts.pix_fmt = pf;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(rems(0.68))
+                                        .font_family("monospace")
+                                        .text_color(rgb(0x71717a))
+                                        .child(format!("Output · {tw}×{th} · Source {fps_s}fps")),
+                                )
+                                .child(if has_audio && !webm {
+                                    render_checkbox(
+                                        "Mute audio (wallpaper)",
+                                        self.export_opts.mute_audio,
+                                        move |_win, cx| {
+                                            ent_chk.update(cx, |s, cx| {
+                                                s.export_opts.mute_audio = !s.export_opts.mute_audio;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div()
+                                        .text_size(rems(0.70))
+                                        .text_color(rgb(0x71717a))
+                                        .child(if webm {
+                                            "WebM output drops audio track"
+                                        } else {
+                                            "No audio track in source video"
+                                        })
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .gap(rems(0.42))
+                                        .pt(rems(0.15))
+                                        .child(
+                                            div()
+                                                .h(rems(1.85))
+                                                .px(rems(0.75))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0x1f1f26))
+                                                .border_1()
+                                                .border_color(rgb(0x2e2e36))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(rems(0.76))
+                                                .text_color(rgb(0xa1a1aa))
+                                                .cursor_pointer()
+                                                .hover(|h| h.text_color(rgb(0xffffff)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_ev, _win, cx| {
+                                                        cx.stop_propagation();
+                                                        ent_cancel.update(cx, |s, cx| {
+                                                            s.close_overlay_and_inputs();
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                )
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(rems(1.85))
+                                                .px(rems(0.9))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0xf4f4f5))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(rems(0.76))
+                                                .text_color(rgb(0x09090b))
+                                                .cursor_pointer()
+                                                .hover(|h| h.bg(rgb(0xffffff)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_ev, _win, cx| {
+                                                        cx.stop_propagation();
+                                                        ent_go.update(cx, |s, cx| {
+                                                            s.start_video_export(cx);
+                                                        });
+                                                    },
+                                                )
+                                                .child("Export..."),
+                                        ),
+                                ),
                         )
                         .into_any_element(),
                 )
@@ -3361,7 +4221,7 @@ impl Render for MonoasciiStudio {
                     on_focus_search: Box::new(move |_win, cx| {
                         ent_f.update(cx, |s, cx| {
                             s.focused_input = FocusedInput::LookSearch;
-                            s.space_held = false;
+                            s.compare_held = false;
                             cx.notify();
                         });
                     }),
@@ -3419,7 +4279,7 @@ impl Render for MonoasciiStudio {
                             } else {
                                 s.overlay = Overlay::PresetsMenu;
                                 s.focused_input = FocusedInput::None;
-                                s.space_held = false;
+                                s.compare_held = false;
                             }
                             cx.notify();
                         });
@@ -3475,15 +4335,7 @@ impl Render for MonoasciiStudio {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _win, cx| {
                 this.drop_active = false;
                 if let Some(first) = paths.paths().first() {
-                    let is_json = first
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-                    if is_json {
-                        this.import_presets_from_path(first.clone(), cx);
-                    } else {
-                        this.load_image(first.clone(), cx);
-                    }
+                    this.open_media_path(first.clone(), cx);
                 }
             }))
             .when(!self.zen_mode, |el| el.child(self.render_top_bar(cx)))
@@ -3560,5 +4412,21 @@ mod tests {
         // Per-slider baseline lookup matches CRT
         assert!((slider_value_from_saved(SliderId::Contrast, &crt_baseline) - 1.80).abs() < 1e-4);
         assert_eq!(slider_value_from_saved(SliderId::FontSize, &crt_baseline), 8.0);
+    }
+
+    #[test]
+    fn bare_key_shortcut_routing() {
+        // Compare works on both images and videos, blocked on modifiers/overlays/inputs
+        assert_eq!(resolve_bare_key_action("c", false, false, false), BareKeyAction::CompareHold);
+        assert_eq!(resolve_bare_key_action("c", true, false, false), BareKeyAction::CompareHold);
+        assert_eq!(resolve_bare_key_action("c", true, false, true), BareKeyAction::None); // Ctrl+C
+        assert_eq!(resolve_bare_key_action("c", true, true, false), BareKeyAction::None); // input/overlay
+
+        // Space works on videos ONLY
+        assert_eq!(resolve_bare_key_action("space", false, false, false), BareKeyAction::None);
+        assert_eq!(resolve_bare_key_action("space", true, false, false), BareKeyAction::TogglePlay);
+        assert_eq!(resolve_bare_key_action("space", true, true, false), BareKeyAction::None);
+        assert_eq!(resolve_bare_key_action(",", true, false, false), BareKeyAction::None);
+        assert_eq!(resolve_bare_key_action(".", true, false, false), BareKeyAction::None);
     }
 }

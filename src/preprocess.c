@@ -64,10 +64,150 @@ static inline float mitchell(float x) {
     return 0.0f;
 }
 
-static void resample_fit(const MaImage *src, const MaConfig *cfg,
-                         int dst_w, int dst_h,
-                         float focus_x, float focus_y,
-                         float *out_y, float *out_a) {
+typedef struct {
+    const uint8_t *rgba;
+    int sw;
+    int sh;
+    int dst_w;
+    int dst_h;
+    float *out_y;
+    float *out_a;
+    float *tmp_ya;
+    const int *x_ix0;
+    const int *x_klen;
+    const float *x_weights;
+    int max_klen_x;
+    int x_start;
+    int x_end;
+    double sy0;
+    double s_span_h;
+    double dy0;
+    double d_span_h;
+    double inv_sy;
+    double rad_y;
+} ResampleCtx;
+
+static void resample_1to1_worker(void *arg, int y0, int y1, int tid) {
+    (void)tid;
+    const ResampleCtx *c = (const ResampleCtx *)arg;
+    int w = c->dst_w;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t * restrict p = c->rgba + (size_t)y * (size_t)w * 4;
+        float * restrict oy = c->out_y + (size_t)y * (size_t)w;
+        float * restrict oa = c->out_a + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) {
+            const uint8_t *px = p + (size_t)x * 4;
+            float r = g_srgb_lut[px[0]];
+            float g = g_srgb_lut[px[1]];
+            float b = g_srgb_lut[px[2]];
+            float a = (float)px[3] * (1.0f / 255.0f);
+            float lum = clampf(0.2126f * r + 0.7152f * g + 0.0722f * b, 0.0f, 1.0f);
+            oy[x] = g_lstar_lut[(int)(lum * 2047.0f + 0.5f)];
+            oa[x] = a;
+        }
+    }
+}
+
+static void resample_horiz_worker(void *arg, int y0, int y1, int tid) {
+    (void)tid;
+    const ResampleCtx *c = (const ResampleCtx *)arg;
+    int sw = c->sw, dst_w = c->dst_w;
+    int x_start = c->x_start, x_end = c->x_end, max_kx = c->max_klen_x;
+    float srow_stack[4096 * 2];
+    float *src_row_ya = (sw <= 4096) ? srow_stack : malloc((size_t)sw * 2 * sizeof(float));
+    if (!src_row_ya) return;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t * restrict rgba_row = c->rgba + ((size_t)y * (size_t)sw) * 4;
+        for (int sx = 0; sx < sw; sx++) {
+            const uint8_t *p = rgba_row + (size_t)sx * 4;
+            float r = g_srgb_lut[p[0]];
+            float g = g_srgb_lut[p[1]];
+            float b = g_srgb_lut[p[2]];
+            float a = (float)p[3] * (1.0f / 255.0f);
+            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            src_row_ya[sx * 2 + 0] = lum * a;
+            src_row_ya[sx * 2 + 1] = a;
+        }
+        float * restrict trow = c->tmp_ya + ((size_t)y * (size_t)dst_w) * 2;
+        if (x_start > 0) memset(trow, 0, (size_t)x_start * 2 * sizeof(float));
+        if (x_end < dst_w) memset(trow + (size_t)x_end * 2, 0, (size_t)(dst_w - x_end) * 2 * sizeof(float));
+        for (int x = x_start; x < x_end; x++) {
+            int ix0 = c->x_ix0[x];
+            int klen = c->x_klen[x];
+            const float * restrict wptr = c->x_weights + (size_t)x * (size_t)max_kx;
+            float ay = 0.0f, aa = 0.0f;
+            for (int k = 0; k < klen; k++) {
+                float w = wptr[k];
+                const float *sp = src_row_ya + (size_t)(ix0 + k) * 2;
+                ay += sp[0] * w;
+                aa += sp[1] * w;
+            }
+            trow[x * 2 + 0] = clampf(ay, 0.0f, 1.0f);
+            trow[x * 2 + 1] = clampf(aa, 0.0f, 1.0f);
+        }
+    }
+    if (src_row_ya != srow_stack) free(src_row_ya);
+}
+
+static void resample_vert_worker(void *arg, int y0, int y1, int tid) {
+    (void)tid;
+    const ResampleCtx *c = (const ResampleCtx *)arg;
+    int sh = c->sh, dst_w = c->dst_w;
+    int y_lo = (int)floor(c->dy0), y_hi = (int)ceil(c->dy0 + c->d_span_h);
+    float rya_stack[4096 * 2];
+    float *row_ya = (dst_w <= 4096) ? rya_stack : malloc((size_t)dst_w * 2 * sizeof(float));
+    if (!row_ya) return;
+    for (int y = y0; y < y1; y++) {
+        float * restrict oy = c->out_y + (size_t)y * (size_t)dst_w;
+        float * restrict oa = c->out_a + (size_t)y * (size_t)dst_w;
+        if (y < y_lo || y >= y_hi) {
+            memset(oy, 0, (size_t)dst_w * sizeof(float));
+            memset(oa, 0, (size_t)dst_w * sizeof(float));
+            continue;
+        }
+        double cy = c->sy0 + (((double)y + 0.5 - c->dy0) / c->d_span_h) * c->s_span_h - 0.5;
+        int iy0 = (int)floor(cy - c->rad_y);
+        int iy1 = (int)ceil(cy + c->rad_y);
+        if (iy0 < 0) iy0 = 0;
+        if (iy1 >= sh) iy1 = sh - 1;
+        int klen = iy1 - iy0 + 1;
+        float wstack[128];
+        float *weights = (klen <= 128) ? wstack : malloc((size_t)klen * sizeof(float));
+        if (!weights) continue;
+        float wsum = 0.0f;
+        for (int iy = iy0; iy <= iy1; iy++) {
+            float w = mitchell((float)((iy - cy) * c->inv_sy));
+            weights[iy - iy0] = w;
+            wsum += w;
+        }
+        if (fabsf(wsum) > 1e-6f) {
+            for (int k = 0; k < klen; k++) weights[k] /= wsum;
+        }
+        memset(row_ya, 0, (size_t)dst_w * 2 * sizeof(float));
+        for (int k = 0; k < klen; k++) {
+            float w = weights[k];
+            const float * restrict trow = c->tmp_ya + ((size_t)(iy0 + k) * (size_t)dst_w) * 2;
+            for (int x = 0; x < dst_w; x++) {
+                row_ya[x * 2 + 0] += trow[x * 2 + 0] * w;
+                row_ya[x * 2 + 1] += trow[x * 2 + 1] * w;
+            }
+        }
+        for (int x = 0; x < dst_w; x++) {
+            float ay = row_ya[x * 2 + 0];
+            float aa = clampf(row_ya[x * 2 + 1], 0.0f, 1.0f);
+            float lum = (aa > 1e-4f) ? clampf(ay / aa, 0.0f, 1.0f) : 0.0f;
+            oy[x] = g_lstar_lut[(int)(lum * 2047.0f + 0.5f)];
+            oa[x] = aa;
+        }
+        if (weights != wstack) free(weights);
+    }
+    if (row_ya != rya_stack) free(row_ya);
+}
+
+static void resample_fit_mt(MaWorkerPool *pool, const MaImage *src, const MaConfig *cfg,
+                            int dst_w, int dst_h,
+                            float focus_x, float focus_y,
+                            float *out_y, float *out_a) {
     init_srgb_lut();
 
     int sw = src->width;
@@ -95,33 +235,22 @@ static void resample_fit(const MaImage *src, const MaConfig *cfg,
         dy0 = ((double)dst_h - d_span_h) * focus_y;
     }
 
-    /* Fast path: exact 1:1 pixel correspondence (no resampling blur or temp buffer needed) */
+    /* Fast path: exact 1:1 pixel correspondence (parallelized with dynamic chunks) */
     if (sw == dst_w && sh == dst_h && fabs(sx0) < 1e-6 && fabs(sy0) < 1e-6 &&
         fabs(dx0) < 1e-6 && fabs(dy0) < 1e-6 &&
         fabs(s_span_w - sw) < 1e-3 && fabs(s_span_h - sh) < 1e-3 &&
         fabs(d_span_w - dst_w) < 1e-3 && fabs(d_span_h - dst_h) < 1e-3) {
-        size_t n = (size_t)dst_w * (size_t)dst_h;
-        for (size_t i = 0; i < n; i++) {
-            const uint8_t *p = src->rgba + i * 4;
-            float r = g_srgb_lut[p[0]];
-            float g = g_srgb_lut[p[1]];
-            float b = g_srgb_lut[p[2]];
-            float a = (float)p[3] * (1.0f / 255.0f);
-            float lum = clampf(0.2126f * r + 0.7152f * g + 0.0722f * b, 0.0f, 1.0f);
-            out_y[i] = g_lstar_lut[(int)(lum * 2047.0f + 0.5f)];
-            out_a[i] = a;
-        }
+        ResampleCtx rctx = {
+            .rgba = src->rgba, .sw = sw, .sh = sh, .dst_w = dst_w, .dst_h = dst_h,
+            .out_y = out_y, .out_a = out_a
+        };
+        ma_pool_run_steal(pool, dst_h, 16, resample_1to1_worker, &rctx);
         return;
     }
 
-    /* Separable pass 1: convert RGBA row-by-row in L1 cache, no giant sw*sh float copy */
-    float *tmp_ya = calloc((size_t)dst_w * (size_t)sh * 2, sizeof(float));
-    float *src_row_ya = malloc((size_t)sw * 2 * sizeof(float));
-    if (!tmp_ya || !src_row_ya) {
-        free(tmp_ya);
-        free(src_row_ya);
-        return;
-    }
+    /* Separable pass 1 (parallel dynamic chunks) */
+    float *tmp_ya = malloc((size_t)dst_w * (size_t)sh * 2 * sizeof(float));
+    if (!tmp_ya) return;
 
     double step_x = s_span_w / d_span_w;
     double inv_sx = (step_x > 1.0) ? (1.0 / step_x) : 1.0;
@@ -138,7 +267,7 @@ static void resample_fit(const MaImage *src, const MaConfig *cfg,
     float *x_weights = malloc((size_t)dst_w * (size_t)max_klen_x * sizeof(float));
     if (!x_ix0 || !x_klen || !x_weights) {
         free(x_ix0); free(x_klen); free(x_weights);
-        free(tmp_ya); free(src_row_ya);
+        free(tmp_ya);
         return;
     }
 
@@ -165,100 +294,24 @@ static void resample_fit(const MaImage *src, const MaConfig *cfg,
         }
     }
 
-    for (int y = 0; y < sh; y++) {
-        const uint8_t *rgba_row = src->rgba + ((size_t)y * sw) * 4;
-        for (int sx = 0; sx < sw; sx++) {
-            const uint8_t *p = rgba_row + sx * 4;
-            float r = g_srgb_lut[p[0]];
-            float g = g_srgb_lut[p[1]];
-            float b = g_srgb_lut[p[2]];
-            float a = (float)p[3] * (1.0f / 255.0f);
-            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-            src_row_ya[sx * 2 + 0] = lum * a;
-            src_row_ya[sx * 2 + 1] = a;
-        }
-        float *trow = tmp_ya + ((size_t)y * dst_w) * 2;
-        for (int x = x_start; x < x_end; x++) {
-            int ix0 = x_ix0[x];
-            int klen = x_klen[x];
-            const float *wptr = x_weights + (size_t)x * (size_t)max_klen_x;
-            float ay = 0.0f, aa = 0.0f;
-            for (int k = 0; k < klen; k++) {
-                float w = wptr[k];
-                const float *sp = src_row_ya + (size_t)(ix0 + k) * 2;
-                ay += sp[0] * w;
-                aa += sp[1] * w;
-            }
-            trow[x * 2 + 0] = clampf(ay, 0.0f, 1.0f);
-            trow[x * 2 + 1] = clampf(aa, 0.0f, 1.0f);
-        }
-    }
+    double step_y = s_span_h / d_span_h;
+    double inv_sy = (step_y > 1.0) ? (1.0 / step_y) : 1.0;
+    double rad_y = 2.0 / inv_sy;
+
+    ResampleCtx rctx = {
+        .rgba = src->rgba, .sw = sw, .sh = sh, .dst_w = dst_w, .dst_h = dst_h,
+        .out_y = out_y, .out_a = out_a, .tmp_ya = tmp_ya,
+        .x_ix0 = x_ix0, .x_klen = x_klen, .x_weights = x_weights,
+        .max_klen_x = max_klen_x, .x_start = x_start, .x_end = x_end,
+        .sy0 = sy0, .s_span_h = s_span_h, .dy0 = dy0, .d_span_h = d_span_h,
+        .inv_sy = inv_sy, .rad_y = rad_y
+    };
+    ma_pool_run_steal(pool, sh, 16, resample_horiz_worker, &rctx);
+    ma_pool_run_steal(pool, dst_h, 16, resample_vert_worker, &rctx);
 
     free(x_ix0);
     free(x_klen);
     free(x_weights);
-    free(src_row_ya);
-
-    /* Separable pass 2: vertical resample tmp(dst_w, sh) -> out(dst_w, dst_h) row-major */
-    double step_y = s_span_h / d_span_h;
-    double inv_sy = (step_y > 1.0) ? (1.0 / step_y) : 1.0;
-    double rad_y = 2.0 / inv_sy;
-    float *row_ya = malloc((size_t)dst_w * 2 * sizeof(float));
-    if (!row_ya) {
-        free(tmp_ya);
-        return;
-    }
-
-    for (int y = 0; y < dst_h; y++) {
-        if (y < (int)floor(dy0) || y >= (int)ceil(dy0 + d_span_h)) {
-            for (int x = 0; x < dst_w; x++) {
-                out_y[(size_t)y * dst_w + x] = 0.0f;
-                out_a[(size_t)y * dst_w + x] = 0.0f;
-            }
-            continue;
-        }
-        double cy = sy0 + (((double)y + 0.5 - dy0) / d_span_h) * s_span_h - 0.5;
-        int iy0 = (int)floor(cy - rad_y);
-        int iy1 = (int)ceil(cy + rad_y);
-        if (iy0 < 0) iy0 = 0;
-        if (iy1 >= sh) iy1 = sh - 1;
-
-        int klen = iy1 - iy0 + 1;
-        float wstack[128];
-        float *weights = (klen <= 128) ? wstack : malloc((size_t)klen * sizeof(float));
-        if (!weights) continue;
-        float wsum = 0.0f;
-        for (int iy = iy0; iy <= iy1; iy++) {
-            float w = mitchell((float)((iy - cy) * inv_sy));
-            weights[iy - iy0] = w;
-            wsum += w;
-        }
-        if (fabsf(wsum) > 1e-6f) {
-            for (int k = 0; k < klen; k++) weights[k] /= wsum;
-        }
-
-        memset(row_ya, 0, (size_t)dst_w * 2 * sizeof(float));
-        for (int k = 0; k < klen; k++) {
-            float w = weights[k];
-            const float *trow = tmp_ya + ((size_t)(iy0 + k) * dst_w) * 2;
-            for (int x = 0; x < dst_w; x++) {
-                row_ya[x * 2 + 0] += trow[x * 2 + 0] * w;
-                row_ya[x * 2 + 1] += trow[x * 2 + 1] * w;
-            }
-        }
-
-        for (int x = 0; x < dst_w; x++) {
-            float ay = row_ya[x * 2 + 0];
-            float aa = clampf(row_ya[x * 2 + 1], 0.0f, 1.0f);
-            float lum = (aa > 1e-4f) ? clampf(ay / aa, 0.0f, 1.0f) : 0.0f;
-            int idx_l = (int)(lum * 2047.0f + 0.5f);
-            out_y[(size_t)y * dst_w + x] = g_lstar_lut[idx_l];
-            out_a[(size_t)y * dst_w + x] = aa;
-        }
-        if (weights != wstack) free(weights);
-    }
-
-    free(row_ya);
     free(tmp_ya);
 }
 
@@ -884,68 +937,48 @@ static void rgb24_to_lstar_row(void *arg, int y0, int y1, int tid) {
     }
 }
 
-void ma_sample_still_cell_rgb(const MaImage *src, const MaConfig *cfg,
-                              int grid_w, int grid_h, float focus_x, float focus_y,
-                              int cols, int rows, int cw, int ch,
-                              uint8_t *out_rgb) {
-    if (!src || !src->rgba || !cfg || !out_rgb || cols <= 0 || rows <= 0 || cw <= 0 || ch <= 0) return;
+typedef struct {
+    const uint8_t *rgba;
+    int sw;
+    int grid_w;
+    int cols;
+    int rows;
+    int cw;
+    int ch;
+    const int *sx_lut;
+    const int *sy_lut;
+    uint8_t *out_rgb;
+} StillRgbCtx;
 
-    int sw = src->width, sh = src->height;
-    double sx0 = 0.0, sy0 = 0.0, s_span_w = sw, s_span_h = sh;
-    double dx0 = 0.0, dy0 = 0.0, d_span_w = grid_w, d_span_h = grid_h;
-
-    if (cfg->fit == MA_FIT_COVER) {
-        double scale = fmax((double)grid_w / sw, (double)grid_h / sh);
-        s_span_w = (double)grid_w / scale;
-        s_span_h = (double)grid_h / scale;
-        sx0 = ((double)sw - s_span_w) * focus_x;
-        sy0 = ((double)sh - s_span_h) * focus_y;
-        if (sx0 < 0.0) sx0 = 0.0;
-        if (sy0 < 0.0) sy0 = 0.0;
-        if (sx0 + s_span_w > sw) sx0 = (double)sw - s_span_w;
-        if (sy0 + s_span_h > sh) sy0 = (double)sh - s_span_h;
-    } else if (cfg->fit == MA_FIT_CONTAIN) {
-        double scale = fmin((double)grid_w / sw, (double)grid_h / sh);
-        d_span_w = sw * scale;
-        d_span_h = sh * scale;
-        dx0 = ((double)grid_w - d_span_w) * focus_x;
-        dy0 = ((double)grid_h - d_span_h) * focus_y;
-    }
-
-    for (int gy = 0; gy < rows; gy++) {
+static void sample_still_cell_rgb_worker(void *arg, int gy0, int gy1, int tid) {
+    (void)tid;
+    const StillRgbCtx *c = (const StillRgbCtx *)arg;
+    int sw = c->sw, cols = c->cols, cw = c->cw, ch = c->ch;
+    for (int gy = gy0; gy < gy1; gy++) {
         int py0 = gy * ch;
         for (int gx = 0; gx < cols; gx++) {
             int px0 = gx * cw;
-            double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
+            uint32_t sr = 0, sg = 0, sb = 0, sa = 0;
             for (int cy = 0; cy < ch; cy++) {
-                double fy = (double)py0 + (double)cy + 0.5;
-                if (fy < dy0 || fy >= dy0 + d_span_h) continue;
-                int sy = (int)floor(sy0 + ((fy - dy0) / d_span_h) * s_span_h);
-                if (sy < 0) sy = 0;
-                if (sy >= sh) sy = sh - 1;
-                const uint8_t *srow = src->rgba + (size_t)sy * (size_t)sw * 4;
+                int sy = c->sy_lut[py0 + cy];
+                if (sy < 0) continue;
+                const uint8_t *srow = c->rgba + (size_t)sy * (size_t)sw * 4;
                 for (int cx = 0; cx < cw; cx++) {
-                    double fx = (double)px0 + (double)cx + 0.5;
-                    if (fx < dx0 || fx >= dx0 + d_span_w) continue;
-                    int sx = (int)floor(sx0 + ((fx - dx0) / d_span_w) * s_span_w);
-                    if (sx < 0) sx = 0;
-                    if (sx >= sw) sx = sw - 1;
+                    int sx = c->sx_lut[px0 + cx];
+                    if (sx < 0) continue;
                     const uint8_t *p = srow + (size_t)sx * 4;
-                    double a = (double)p[3] * (1.0 / 255.0);
-                    sr += (double)p[0] * a;
-                    sg += (double)p[1] * a;
-                    sb += (double)p[2] * a;
+                    uint32_t a = p[3];
+                    sr += (uint32_t)p[0] * a;
+                    sg += (uint32_t)p[1] * a;
+                    sb += (uint32_t)p[2] * a;
                     sa += a;
                 }
             }
-            uint8_t *dst = out_rgb + ((size_t)gy * (size_t)cols + (size_t)gx) * 3;
-            if (sa > 1e-4) {
-                int r = (int)round(sr / sa);
-                int g = (int)round(sg / sa);
-                int b = (int)round(sb / sa);
-                dst[0] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
-                dst[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
-                dst[2] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+            uint8_t *dst = c->out_rgb + ((size_t)gy * (size_t)cols + (size_t)gx) * 3;
+            if (sa > 0) {
+                dst[0] = (uint8_t)((sr + (sa >> 1)) / sa);
+                dst[1] = (uint8_t)((sg + (sa >> 1)) / sa);
+                dst[2] = (uint8_t)((sb + (sa >> 1)) / sa);
             } else {
                 dst[0] = dst[1] = dst[2] = 0;
             }
@@ -953,60 +986,20 @@ void ma_sample_still_cell_rgb(const MaImage *src, const MaConfig *cfg,
     }
 }
 
-void ma_sample_still_px_rgb(const MaImage *src, const MaConfig *cfg,
-                            int grid_w, int grid_h, float focus_x, float focus_y,
-                            uint8_t *out_rgb) {
-    if (!src || !src->rgba || !cfg || !out_rgb || grid_w <= 0 || grid_h <= 0) return;
-
-    int sw = src->width, sh = src->height;
-    double sx0 = 0.0, sy0 = 0.0, s_span_w = sw, s_span_h = sh;
-    double dx0 = 0.0, dy0 = 0.0, d_span_w = grid_w, d_span_h = grid_h;
-
-    if (cfg->fit == MA_FIT_COVER) {
-        double scale = fmax((double)grid_w / sw, (double)grid_h / sh);
-        s_span_w = (double)grid_w / scale;
-        s_span_h = (double)grid_h / scale;
-        sx0 = ((double)sw - s_span_w) * focus_x;
-        sy0 = ((double)sh - s_span_h) * focus_y;
-        if (sx0 < 0.0) sx0 = 0.0;
-        if (sy0 < 0.0) sy0 = 0.0;
-        if (sx0 + s_span_w > sw) sx0 = (double)sw - s_span_w;
-        if (sy0 + s_span_h > sh) sy0 = (double)sh - s_span_h;
-    } else if (cfg->fit == MA_FIT_CONTAIN) {
-        double scale = fmin((double)grid_w / sw, (double)grid_h / sh);
-        d_span_w = sw * scale;
-        d_span_h = sh * scale;
-        dx0 = ((double)grid_w - d_span_w) * focus_x;
-        dy0 = ((double)grid_h - d_span_h) * focus_y;
-    }
-
-    int *sx_lut = malloc((size_t)grid_w * sizeof(int));
-    if (!sx_lut) return;
-    for (int x = 0; x < grid_w; x++) {
-        double fx = (double)x + 0.5;
-        if (fx < dx0 || fx >= dx0 + d_span_w) {
-            sx_lut[x] = -1;
-        } else {
-            int sx = (int)floor(sx0 + ((fx - dx0) / d_span_w) * s_span_w);
-            if (sx < 0) sx = 0;
-            if (sx >= sw) sx = sw - 1;
-            sx_lut[x] = sx;
-        }
-    }
-
-    for (int y = 0; y < grid_h; y++) {
-        uint8_t *dst = out_rgb + (size_t)y * (size_t)grid_w * 3;
-        double fy = (double)y + 0.5;
-        if (fy < dy0 || fy >= dy0 + d_span_h) {
-            memset(dst, 0, (size_t)grid_w * 3);
+static void sample_still_px_rgb_worker(void *arg, int y0, int y1, int tid) {
+    (void)tid;
+    const StillRgbCtx *c = (const StillRgbCtx *)arg;
+    int sw = c->sw, gw = c->grid_w;
+    for (int y = y0; y < y1; y++) {
+        uint8_t * restrict dst = c->out_rgb + (size_t)y * (size_t)gw * 3;
+        int sy = c->sy_lut[y];
+        if (sy < 0) {
+            memset(dst, 0, (size_t)gw * 3);
             continue;
         }
-        int sy = (int)floor(sy0 + ((fy - dy0) / d_span_h) * s_span_h);
-        if (sy < 0) sy = 0;
-        if (sy >= sh) sy = sh - 1;
-        const uint8_t *srow = src->rgba + (size_t)sy * (size_t)sw * 4;
-        for (int x = 0; x < grid_w; x++) {
-            int sx = sx_lut[x];
+        const uint8_t * restrict srow = c->rgba + (size_t)sy * (size_t)sw * 4;
+        for (int x = 0; x < gw; x++) {
+            int sx = c->sx_lut[x];
             if (sx < 0) {
                 dst[x * 3 + 0] = 0;
                 dst[x * 3 + 1] = 0;
@@ -1019,7 +1012,103 @@ void ma_sample_still_px_rgb(const MaImage *src, const MaConfig *cfg,
             }
         }
     }
+}
+
+static void build_fit_xy_luts(const MaImage *src, const MaConfig *cfg,
+                              int grid_w, int grid_h, float focus_x, float focus_y,
+                              int *sx_lut, int *sy_lut) {
+    int sw = src->width, sh = src->height;
+    double sx0 = 0.0, sy0 = 0.0, s_span_w = sw, s_span_h = sh;
+    double dx0 = 0.0, dy0 = 0.0, d_span_w = grid_w, d_span_h = grid_h;
+    if (cfg->fit == MA_FIT_COVER) {
+        double scale = fmax((double)grid_w / sw, (double)grid_h / sh);
+        s_span_w = (double)grid_w / scale;
+        s_span_h = (double)grid_h / scale;
+        sx0 = ((double)sw - s_span_w) * focus_x;
+        sy0 = ((double)sh - s_span_h) * focus_y;
+        if (sx0 < 0.0) sx0 = 0.0;
+        if (sy0 < 0.0) sy0 = 0.0;
+        if (sx0 + s_span_w > sw) sx0 = (double)sw - s_span_w;
+        if (sy0 + s_span_h > sh) sy0 = (double)sh - s_span_h;
+    } else if (cfg->fit == MA_FIT_CONTAIN) {
+        double scale = fmin((double)grid_w / sw, (double)grid_h / sh);
+        d_span_w = sw * scale;
+        d_span_h = sh * scale;
+        dx0 = ((double)grid_w - d_span_w) * focus_x;
+        dy0 = ((double)grid_h - d_span_h) * focus_y;
+    }
+    for (int x = 0; x < grid_w; x++) {
+        double fx = (double)x + 0.5;
+        if (fx < dx0 || fx >= dx0 + d_span_w) {
+            sx_lut[x] = -1;
+        } else {
+            int sx = (int)floor(sx0 + ((fx - dx0) / d_span_w) * s_span_w);
+            if (sx < 0) sx = 0;
+            if (sx >= sw) sx = sw - 1;
+            sx_lut[x] = sx;
+        }
+    }
+    for (int y = 0; y < grid_h; y++) {
+        double fy = (double)y + 0.5;
+        if (fy < dy0 || fy >= dy0 + d_span_h) {
+            sy_lut[y] = -1;
+        } else {
+            int sy = (int)floor(sy0 + ((fy - dy0) / d_span_h) * s_span_h);
+            if (sy < 0) sy = 0;
+            if (sy >= sh) sy = sh - 1;
+            sy_lut[y] = sy;
+        }
+    }
+}
+
+void ma_sample_still_cell_rgb_mt(MaWorkerPool *pool, const MaImage *src, const MaConfig *cfg,
+                                 int grid_w, int grid_h, float focus_x, float focus_y,
+                                 int cols, int rows, int cw, int ch,
+                                 uint8_t *out_rgb) {
+    if (!src || !src->rgba || !cfg || !out_rgb || cols <= 0 || rows <= 0 || cw <= 0 || ch <= 0) return;
+    int *sx_lut = malloc((size_t)grid_w * sizeof(int));
+    int *sy_lut = malloc((size_t)grid_h * sizeof(int));
+    if (!sx_lut || !sy_lut) { free(sx_lut); free(sy_lut); return; }
+    build_fit_xy_luts(src, cfg, grid_w, grid_h, focus_x, focus_y, sx_lut, sy_lut);
+    StillRgbCtx ctx = {
+        .rgba = src->rgba, .sw = src->width, .grid_w = grid_w,
+        .cols = cols, .rows = rows, .cw = cw, .ch = ch,
+        .sx_lut = sx_lut, .sy_lut = sy_lut, .out_rgb = out_rgb
+    };
+    ma_pool_run_steal(pool, rows, 4, sample_still_cell_rgb_worker, &ctx);
     free(sx_lut);
+    free(sy_lut);
+}
+
+void ma_sample_still_cell_rgb(const MaImage *src, const MaConfig *cfg,
+                              int grid_w, int grid_h, float focus_x, float focus_y,
+                              int cols, int rows, int cw, int ch,
+                              uint8_t *out_rgb) {
+    ma_sample_still_cell_rgb_mt(NULL, src, cfg, grid_w, grid_h, focus_x, focus_y,
+                                cols, rows, cw, ch, out_rgb);
+}
+
+void ma_sample_still_px_rgb_mt(MaWorkerPool *pool, const MaImage *src, const MaConfig *cfg,
+                               int grid_w, int grid_h, float focus_x, float focus_y,
+                               uint8_t *out_rgb) {
+    if (!src || !src->rgba || !cfg || !out_rgb || grid_w <= 0 || grid_h <= 0) return;
+    int *sx_lut = malloc((size_t)grid_w * sizeof(int));
+    int *sy_lut = malloc((size_t)grid_h * sizeof(int));
+    if (!sx_lut || !sy_lut) { free(sx_lut); free(sy_lut); return; }
+    build_fit_xy_luts(src, cfg, grid_w, grid_h, focus_x, focus_y, sx_lut, sy_lut);
+    StillRgbCtx ctx = {
+        .rgba = src->rgba, .sw = src->width, .grid_w = grid_w,
+        .sx_lut = sx_lut, .sy_lut = sy_lut, .out_rgb = out_rgb
+    };
+    ma_pool_run_steal(pool, grid_h, 16, sample_still_px_rgb_worker, &ctx);
+    free(sx_lut);
+    free(sy_lut);
+}
+
+void ma_sample_still_px_rgb(const MaImage *src, const MaConfig *cfg,
+                            int grid_w, int grid_h, float focus_x, float focus_y,
+                            uint8_t *out_rgb) {
+    ma_sample_still_px_rgb_mt(NULL, src, cfg, grid_w, grid_h, focus_x, focus_y, out_rgb);
 }
 
 void ma_srgb_rgb24_to_lstar_mt(MaWorkerPool *pool, const uint8_t *rgb, int w, int h,
@@ -1091,8 +1180,8 @@ static void blur5_vert_worker(void *arg, int y0, int y1, int tid) {
 
 static void blur5_mt(MaWorkerPool *pool, const float *src, float *dst, float *tmp, int w, int h) {
     Blur5Ctx ctx = { .src = src, .dst = dst, .tmp = tmp, .w = w, .h = h };
-    ma_pool_run(pool, h, blur5_horiz_worker, &ctx);
-    ma_pool_run(pool, h, blur5_vert_worker, &ctx);
+    ma_pool_run_steal(pool, h, 16, blur5_horiz_worker, &ctx);
+    ma_pool_run_steal(pool, h, 16, blur5_vert_worker, &ctx);
 }
 
 /* Tile-based Contrast Limited Adaptive Histogram Equalization + Fused Stretch & Tone LUT */
@@ -1442,12 +1531,13 @@ static bool detect_light_paper(const float *lum, const float *alpha, int w, int 
     uint32_t total = 0, border_total = 0, top_total = 0;
     int bw = (w / 12 > 4) ? w / 12 : 4;
     int bh = (h / 12 > 4) ? h / 12 : 4;
+    int step = (w >= 960 && h >= 540) ? 4 : 1;
 
-    for (int y = 0; y < h; y++) {
+    for (int y = 0; y < h; y += step) {
         bool is_top = (y < bh);
         bool is_by = is_top || (y >= h - bh);
         bool upper_half = (y < h / 2);
-        for (int x = 0; x < w; x++) {
+        for (int x = 0; x < w; x += step) {
             size_t idx = (size_t)y * w + x;
             if (alpha[idx] < 0.5f) continue;
             int b = (int)(lum[idx] * 255.0f + 0.5f);
@@ -2151,9 +2241,13 @@ static void scharr_motion_worker(void *arg, int y0, int y1, int tid) {
     }
 }
 
-MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
-                           int grid_w, int grid_h, float focus_x, float focus_y,
-                           MaWorkerPool *pool, MaVideoState *vs, MaWorkField *out) {
+static MaError preprocess_work_inner(const MaImage *src, const MaConfig *cfg,
+                                     int grid_w, int grid_h, float focus_x, float focus_y,
+                                     MaWorkerPool *pool, MaVideoState *vs,
+                                     float *ext_lum, float *ext_alpha, float *ext_ink,
+                                     float *ext_grad, float *ext_jxx, float *ext_jxy, float *ext_jyy,
+                                     float *ext_wa, float *ext_wb, float *ext_wc,
+                                     MaWorkField *out) {
     if ((!src && !vs) || (src && !src->rgba) || !cfg || !out || grid_w <= 2 || grid_h <= 2) {
         return MA_ERR_ARG;
     }
@@ -2162,6 +2256,7 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
     size_t n = (size_t)grid_w * (size_t)grid_h;
     float *lum, *alpha, *ink, *grad_mag, *jxx, *jxy, *jyy, *work_a, *work_b, *work_c;
     float *motion = NULL;
+    bool using_ext = (ext_lum != NULL);
 
     if (vs) {
         lum = vs->lum; alpha = vs->alpha; ink = vs->ink;
@@ -2169,6 +2264,10 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
         jxx = NULL; jxy = NULL; jyy = NULL; /* computed in-register for active structured cells */
         work_a = vs->work_a; work_b = vs->work_b; work_c = vs->work_c;
         motion = vs->motion;
+    } else if (using_ext) {
+        lum = ext_lum; alpha = ext_alpha; ink = ext_ink; grad_mag = ext_grad;
+        jxx = ext_jxx; jxy = ext_jxy; jyy = ext_jyy;
+        work_a = ext_wa; work_b = ext_wb; work_c = ext_wc;
     } else {
         lum = calloc(n, sizeof(float));
         alpha = calloc(n, sizeof(float));
@@ -2190,8 +2289,28 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
     }
 
     if (src) {
-        resample_fit(src, cfg, grid_w, grid_h, focus_x, focus_y, lum, alpha);
+        resample_fit_mt(pool, src, cfg, grid_w, grid_h, focus_x, focus_y, lum, alpha);
     }
+
+    bool is_opaque_still = false;
+    if (src && cfg->fit != MA_FIT_CONTAIN) {
+        /* Quick strided opacity check (sample ~1024 pixels) to unlock AVX2 full_box CLAHE fast path */
+        is_opaque_still = true;
+        size_t total_px = (size_t)src->width * (size_t)src->height;
+        size_t step_px = (total_px > 1024) ? (total_px / 1024) : 1;
+        for (size_t pi = 0; pi < total_px; pi += step_px) {
+            if (src->rgba[pi * 4 + 3] < 250) { is_opaque_still = false; break; }
+        }
+        if (is_opaque_still) {
+            for (int y = 0; y < grid_h; y += 16) {
+                if (alpha[(size_t)y * (size_t)grid_w] < 0.99f ||
+                    alpha[(size_t)y * (size_t)grid_w + (size_t)(grid_w - 1)] < 0.99f) {
+                    is_opaque_still = false; break;
+                }
+            }
+        }
+    }
+    bool full_box_fast = (vs != NULL && vs->full_box) || is_opaque_still;
 
     float paper_l = 1.0f;
     bool is_light_paper = false;
@@ -2367,7 +2486,7 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
         cctx->inv_span = (span > 0.10f) ? (1.0f / span) : 1.0f;
         cctx->stretch_blend = stretch_blend;
         cctx->do_tone = true;
-        cctx->full_box = (vs != NULL && vs->full_box);
+        cctx->full_box = full_box_fast;
         cctx->tone_lut = tctx->lut;
         cctx->tx0 = tx0;
         cctx->tx1 = tx1;
@@ -2480,7 +2599,7 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
             .light_theme = light_theme, .invert = cfg->invert,
             .bf = bf, .lo = bf * 0.65f, .hi = bf * 1.65f
         };
-        ma_pool_run(pool, vs->rows, fused_blur_scharr_row_worker, &smctx);
+        ma_pool_run_steal(pool, vs->rows, 4, fused_blur_scharr_row_worker, &smctx);
         double tp5 = ma_now_ms();
         vs->prof_scharr_ms += (tp5 - tp3);
     } else {
@@ -2505,7 +2624,7 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
             .light_theme = light_theme, .invert = cfg->invert,
             .bf = bf, .lo = bf * 0.65f, .hi = bf * 1.65f
         };
-        ma_pool_run(pool, grid_h, scharr_motion_worker, &smctx);
+        ma_pool_run_steal(pool, grid_h, 16, scharr_motion_worker, &smctx);
         double tp5 = ma_now_ms();
         if (vs) vs->prof_scharr_ms += (tp5 - tp4);
     }
@@ -2603,7 +2722,7 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
         }
     }
 
-    if (!vs) {
+    if (!vs && !using_ext) {
         free(work_a);
         free(work_b);
         free(work_c);
@@ -2624,10 +2743,28 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
     out->resolved_mode = rmode;
     out->source_is_light_paper = is_light_paper;
     out->light_theme = light_theme;
-    out->full_box = (vs != NULL && vs->full_box);
-    out->owns_buffers = (vs == NULL);
+    out->full_box = full_box_fast;
+    out->owns_buffers = (vs == NULL && !using_ext);
     out->cell_rgb = (vs && vs->color_active) ? vs->cell_rgb : NULL;
     return MA_OK;
+}
+
+MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
+                           int grid_w, int grid_h, float focus_x, float focus_y,
+                           MaWorkerPool *pool, MaVideoState *vs, MaWorkField *out) {
+    return preprocess_work_inner(src, cfg, grid_w, grid_h, focus_x, focus_y, pool, vs,
+                                 NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, out);
+}
+
+MaError ma_preprocess_still_bufs(const MaImage *src, const MaConfig *cfg,
+                                 int grid_w, int grid_h, float focus_x, float focus_y,
+                                 MaWorkerPool *pool,
+                                 float *lum, float *alpha, float *ink, float *grad_mag,
+                                 float *jxx, float *jxy, float *jyy,
+                                 float *work_a, float *work_b, float *work_c,
+                                 MaWorkField *out) {
+    return preprocess_work_inner(src, cfg, grid_w, grid_h, focus_x, focus_y, pool, NULL,
+                                 lum, alpha, ink, grad_mag, jxx, jxy, jyy, work_a, work_b, work_c, out);
 }
 
 MaError ma_preprocess(const MaImage *src, const MaConfig *cfg,

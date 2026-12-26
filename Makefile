@@ -5,7 +5,7 @@ SIMD_FLAGS :=
 else
 SIMD_FLAGS := $(shell grep -qw avx2 /proc/cpuinfo 2>/dev/null && echo "-mavx2 -mfma")
 endif
-CFLAGS   := -std=c99 -O2 -ftree-vectorize -fno-math-errno -ffp-contract=fast $(SIMD_FLAGS) -Wall -Wextra -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L
+CFLAGS   := -std=c99 -O3 -ftree-vectorize -fno-math-errno -ffp-contract=fast $(SIMD_FLAGS) -Wall -Wextra -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L
 INCLUDES := -Iinclude $(shell pkg-config --cflags freetype2 fontconfig libpng libjpeg libwebp)
 LIBS     := $(shell pkg-config --libs freetype2 fontconfig libpng libjpeg libwebp) -lz -lm -lpthread
 

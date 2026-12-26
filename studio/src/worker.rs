@@ -54,11 +54,14 @@ pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra
 }
 
-pub fn rgba_to_render_image(rgba: &[u8], width: u32, height: u32) -> Result<Arc<RenderImage>, String> {
-    let bgra = rgba_to_bgra(rgba);
+pub fn bgra_to_render_image(bgra: Vec<u8>, width: u32, height: u32) -> Result<Arc<RenderImage>, String> {
     let buf = RgbaImage::from_raw(width, height, bgra)
         .ok_or_else(|| "invalid buffer dimensions for RenderImage".to_string())?;
     Ok(Arc::new(RenderImage::new(smallvec![Frame::new(buf)])))
+}
+
+pub fn rgba_to_render_image(rgba: &[u8], width: u32, height: u32) -> Result<Arc<RenderImage>, String> {
+    bgra_to_render_image(rgba_to_bgra(rgba), width, height)
 }
 
 pub struct RenderJob {
@@ -105,6 +108,7 @@ impl RenderWorker {
         thread::Builder::new()
             .name("monoascii-render".into())
             .spawn(move || {
+                let mut session = ffi::Session::new(0).ok();
                 loop {
                     let job = {
                         let (lock, cv) = &*worker_slot;
@@ -122,17 +126,24 @@ impl RenderWorker {
                     let (target_w, target_h) =
                         job.params.output.dimensions(job.source.width, job.source.height);
                     let cfg = job.params.to_ma_config(target_w, target_h, job.preview);
-                    let res = ffi::render_memory(
-                        &job.source.rgba,
-                        job.source.width,
-                        job.source.height,
-                        cfg,
-                        job.params.font_path.as_deref(),
-                    );
+                    if session.is_none() {
+                        session = ffi::Session::new(0).ok();
+                    }
+                    let res = match session.as_mut() {
+                        Some(sess) => sess.render_bgra(
+                            &job.source.rgba,
+                            job.source.width,
+                            job.source.height,
+                            cfg,
+                            job.params.font_path.as_deref(),
+                            job.preview,
+                        ),
+                        None => Err("failed to create monoascii render session".to_string()),
+                    };
                     let output = match res {
                         Ok(rendered) => {
-                            let img = rgba_to_render_image(
-                                &rendered.rgba,
+                            let img = bgra_to_render_image(
+                                rendered.bgra,
                                 rendered.width,
                                 rendered.height,
                             );

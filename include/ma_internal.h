@@ -160,6 +160,13 @@ MaError ma_video_state_init(MaVideoState *vs, const MaConfig *cfg, const MaFontA
 void ma_video_state_free(MaVideoState *vs);
 
 /* Fast LUT / parallel preprocess & match entrypoints */
+void ma_sample_still_cell_rgb_mt(MaWorkerPool *pool, const MaImage *src, const MaConfig *cfg,
+                                 int grid_w, int grid_h, float focus_x, float focus_y,
+                                 int cols, int rows, int cw, int ch,
+                                 uint8_t *out_rgb);
+void ma_sample_still_px_rgb_mt(MaWorkerPool *pool, const MaImage *src, const MaConfig *cfg,
+                               int grid_w, int grid_h, float focus_x, float focus_y,
+                               uint8_t *out_rgb);
 void ma_sample_still_cell_rgb(const MaImage *src, const MaConfig *cfg,
                               int grid_w, int grid_h, float focus_x, float focus_y,
                               int cols, int rows, int cw, int ch,
@@ -179,6 +186,13 @@ void ma_yuv420_to_lstar_mt(MaWorkerPool *pool, const uint8_t *yuv, int stride_w,
 MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
                            int grid_w, int grid_h, float focus_x, float focus_y,
                            MaWorkerPool *pool, MaVideoState *vs, MaWorkField *out);
+MaError ma_preprocess_still_bufs(const MaImage *src, const MaConfig *cfg,
+                                 int grid_w, int grid_h, float focus_x, float focus_y,
+                                 MaWorkerPool *pool,
+                                 float *lum, float *alpha, float *ink, float *grad_mag,
+                                 float *jxx, float *jxy, float *jyy,
+                                 float *work_a, float *work_b, float *work_c,
+                                 MaWorkField *out);
 
 MaError ma_match_grid_fast(const MaWorkField *wf, const MaFontAtlas *atlas,
                            const MaConfig *cfg, int cols, int rows,

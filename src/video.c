@@ -620,6 +620,11 @@ MaError ma_process_video(const char *in_path, const char *out_path,
     pthread_create(&aw.th, NULL, writer_thread, &aw);
 
     int frames = 0;
+    const char *prog_env = getenv("MA_PROGRESS");
+    bool emit_progress = (prog_env && prog_env[0] == '1');
+    int64_t total_est = (vp.nb_frames > 0)
+        ? vp.nb_frames
+        : (int64_t)llround(vp.duration * vp.fps);
     double sum_wait_dec = 0.0, sum_prep = 0.0, sum_match = 0.0, sum_render = 0.0, sum_wait_enc = 0.0;
     MaRenderMode rmode = cfg->mode;
     int rslot = 0, wslot = 0;
@@ -695,6 +700,14 @@ MaError ma_process_video(const char *in_path, const char *out_path,
 
         wslot ^= 1;
         frames++;
+        if (emit_progress && (frames == 1 || (frames & 3) == 0)) {
+            fprintf(stderr, "PROGRESS %d/%lld\n", frames, (long long)total_est);
+            fflush(stderr);
+        }
+    }
+    if (emit_progress && frames > 0) {
+        fprintf(stderr, "PROGRESS %d/%lld\n", frames, (long long)(total_est > frames ? total_est : frames));
+        fflush(stderr);
     }
 
     pthread_mutex_lock(&ar.mu);

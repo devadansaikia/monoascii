@@ -285,6 +285,21 @@ MaError ma_export_ansi(const char *path, const MaGrid *grid, bool to_stdout);
 MaError ma_export_svg(const char *path, const MaGrid *grid, const MaFontAtlas *atlas);
 
 /* High-level pipeline */
+typedef struct MaSession MaSession;
+MaSession *ma_session_create(int threads);
+void ma_session_destroy(MaSession *sess);
+/* Persistent reusable render session (zero steady-state malloc, cached font atlas & pool).
+ * When out_bgra is true, writes BGRA8 directly (fused into the final composite/bloom pass).
+ * *out_ptr points into session-owned memory valid until the next render or destroy call. */
+MaError ma_session_render(MaSession *sess, const MaImage *src, const MaConfig *cfg,
+                          bool out_bgra, const uint8_t **out_ptr,
+                          int *out_w, int *out_h, MaStats *stats);
+/* Fast WYSIWYG preview/playback path: identical grid/tone/color/bloom, parallel matching
+ * (matches ma_process_video), zero sequential error-diffusion stall. */
+MaError ma_session_render_fast(MaSession *sess, const MaImage *src, const MaConfig *cfg,
+                               bool out_bgra, const uint8_t **out_ptr,
+                               int *out_w, int *out_h, MaStats *stats);
+
 bool ma_is_video_path(const char *path);
 MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
                          MaImage *out, MaStats *stats);

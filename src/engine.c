@@ -138,6 +138,8 @@ static float g_pow_082[1024];
 static float g_pow_058[1024];
 static float g_pow_044[1024];
 static float g_pow_072[1024];
+static float g_mask_gain_dark[256];
+static float g_mask_gain_light[256];
 static bool g_pow_lut_init = false;
 
 static void init_pow_luts(void) {
@@ -148,6 +150,18 @@ static void init_pow_luts(void) {
         g_pow_058[i] = powf(x, 0.58f);
         g_pow_044[i] = powf(x, 0.44f);
         g_pow_072[i] = powf(x, 0.72f);
+    }
+    for (int i = 0; i < 256; i++) {
+        float max_c = (float)i * (1.0f / 255.0f);
+        if (i < 2) {
+            g_mask_gain_dark[i] = 0.0f;
+            g_mask_gain_light[i] = 0.0f;
+        } else {
+            float lift_d = clampf(powf(max_c, 0.36f) * 1.08f, 0.35f, 1.0f);
+            float lift_l = clampf(powf(max_c, 1.10f), 0.0f, 0.85f);
+            g_mask_gain_dark[i] = (lift_d / max_c) * (1.0f / 255.0f);
+            g_mask_gain_light[i] = (lift_l / max_c) * (1.0f / 255.0f);
+        }
     }
     g_pow_lut_init = true;
 }
@@ -305,6 +319,7 @@ static void extract_cell_features(const MaWorkField *wf, const MaFontAtlas *atla
     }
     f->fast_smooth = false;
 
+    bool need_orient_hog = (wf->resolved_mode != MA_MODE_TONAL);
     float sum_xx = 0.0f, sum_xy = 0.0f, sum_yy = 0.0f;
     float z_acc[12] = {0};
 #ifdef __AVX2__
@@ -331,7 +346,7 @@ static void extract_cell_features(const MaWorkField *wf, const MaFontAtlas *atla
             int x = px0 + cx;
             size_t idx = row_off + (size_t)cx;
             float v = r0[x];
-            if (!no_j) {
+            if (need_orient_hog && !no_j) {
                 sum_xx += wf->jxx[idx];
                 sum_xy += wf->jxy[idx];
                 sum_yy += wf->jyy[idx];
@@ -353,29 +368,31 @@ static void extract_cell_features(const MaWorkField *wf, const MaFontAtlas *atla
                 }
             }
 
-            int xm = interior ? (x - 1) : ((x > 0) ? x - 1 : 0);
-            int xp = interior ? (x + 1) : ((x + 1 < gw) ? x + 1 : gw - 1);
-            float tl = rm[xm], tc = rm[x], tr = rm[xp];
-            float ml = r0[xm],            mr = r0[xp];
-            float bl = rp[xm], bc = rp[x], br = rp[xp];
-            float gx_i = (3.0f * (tr - tl) + 10.0f * (mr - ml) + 3.0f * (br - bl)) * (1.0f / 16.0f);
-            float gy_i = (3.0f * (bl - tl) + 10.0f * (bc - tc) + 3.0f * (br - tr)) * (1.0f / 16.0f);
-            if (no_j) {
-                sum_xx += gx_i * gx_i;
-                sum_xy += gx_i * gy_i;
-                sum_yy += gy_i * gy_i;
-            }
-            float mag2_i = gx_i * gx_i + gy_i * gy_i;
-            if (mag2_i > 1e-8f) {
-                float mag_i = sqrtf(mag2_i);
-                int qx = (cx >= x_split) ? 1 : 0;
-                float bin_f = fast_atan_pi(gx_i, -gy_i) * 4.0f;
-                int b0 = (int)bin_f & 3;
-                int b1 = (b0 + 1) & 3;
-                float frac = bin_f - (float)(int)bin_f;
-                int qbase = (qy * 2 + qx) * 4;
-                hog[qbase + b0] += mag_i * (1.0f - frac);
-                hog[qbase + b1] += mag_i * frac;
+            if (need_orient_hog) {
+                int xm = interior ? (x - 1) : ((x > 0) ? x - 1 : 0);
+                int xp = interior ? (x + 1) : ((x + 1 < gw) ? x + 1 : gw - 1);
+                float tl = rm[xm], tc = rm[x], tr = rm[xp];
+                float ml = r0[xm],            mr = r0[xp];
+                float bl = rp[xm], bc = rp[x], br = rp[xp];
+                float gx_i = (3.0f * (tr - tl) + 10.0f * (mr - ml) + 3.0f * (br - bl)) * (1.0f / 16.0f);
+                float gy_i = (3.0f * (bl - tl) + 10.0f * (bc - tc) + 3.0f * (br - tr)) * (1.0f / 16.0f);
+                if (no_j) {
+                    sum_xx += gx_i * gx_i;
+                    sum_xy += gx_i * gy_i;
+                    sum_yy += gy_i * gy_i;
+                }
+                float mag2_i = gx_i * gx_i + gy_i * gy_i;
+                if (mag2_i > 1e-8f) {
+                    float mag_i = sqrtf(mag2_i);
+                    int qx = (cx >= x_split) ? 1 : 0;
+                    float bin_f = fast_atan_pi(gx_i, -gy_i) * 4.0f;
+                    int b0 = (int)bin_f & 3;
+                    int b1 = (b0 + 1) & 3;
+                    float frac = bin_f - (float)(int)bin_f;
+                    int qbase = (qy * 2 + qx) * 4;
+                    hog[qbase + b0] += mag_i * (1.0f - frac);
+                    hog[qbase + b1] += mag_i * frac;
+                }
             }
         }
     }
@@ -386,14 +403,19 @@ static void extract_cell_features(const MaWorkField *wf, const MaFontAtlas *atla
     }
 #endif
 
-    float hog_norm2 = 0.0f;
-    for (int i = 0; i < 16; i++) hog_norm2 += hog[i] * hog[i];
-    float hog_energy = sqrtf(hog_norm2) / fmaxf(1.0f, (float)cell_px * 0.15f);
-    f->hog_gate = clampf((hog_energy - 0.04f) * 2.2f, 0.0f, 1.0f);
-    if (hog_norm2 > 1e-6f) {
-        float inv_h = 1.0f / sqrtf(hog_norm2);
-        for (int i = 0; i < 16; i++) f->hog16[i] = hog[i] * inv_h;
+    if (need_orient_hog) {
+        float hog_norm2 = 0.0f;
+        for (int i = 0; i < 16; i++) hog_norm2 += hog[i] * hog[i];
+        float hog_energy = sqrtf(hog_norm2) / fmaxf(1.0f, (float)cell_px * 0.15f);
+        f->hog_gate = clampf((hog_energy - 0.04f) * 2.2f, 0.0f, 1.0f);
+        if (hog_norm2 > 1e-6f) {
+            float inv_h = 1.0f / sqrtf(hog_norm2);
+            for (int i = 0; i < 16; i++) f->hog16[i] = hog[i] * inv_h;
+        } else {
+            memset(f->hog16, 0, sizeof(f->hog16));
+        }
     } else {
+        f->hog_gate = 0.0f;
         memset(f->hog16, 0, sizeof(f->hog16));
     }
 
@@ -923,35 +945,32 @@ static void stylize_cell_color(const uint8_t src_rgb[3],
     out_rgb[2] = (uint8_t)roundf(clampf(lerpf(bgb, fb, fg_t), 0.0f, 1.0f) * 255.0f);
 }
 
-/* Mask mode: per-pixel luma-preserved peak lift + sat + high-floor fg_t modulation */
+/* Mask mode: per-pixel luma-preserved peak lift + sat + high-floor fg_t modulation (exact 256-entry LUT) */
 static inline void lift_mask_pixel_rgb(uint8_t r8, uint8_t g8, uint8_t b8,
                                        const uint8_t bg[3], bool light_theme,
                                        float mask_t, float sat,
                                        uint8_t out_rgb[3]) {
-    float sr = (float)r8 * (1.0f / 255.0f);
-    float sg = (float)g8 * (1.0f / 255.0f);
-    float sb = (float)b8 * (1.0f / 255.0f);
-    float max_c = fmaxf(sr, fmaxf(sg, sb));
-    if (max_c < 0.004f) {
+    uint8_t mx = r8;
+    if (g8 > mx) mx = g8;
+    if (b8 > mx) mx = b8;
+    if (mx < 2) {
         out_rgb[0] = bg[0];
         out_rgb[1] = bg[1];
         out_rgb[2] = bg[2];
         return;
     }
-    float lift_pk = light_theme
-        ? clampf(powf(max_c, 1.10f), 0.0f, 0.85f)
-        : clampf(powf(max_c, 0.36f) * 1.08f, 0.35f, 1.0f);
-    float gain = lift_pk / max_c;
-    float lr = clampf(sr * gain, 0.0f, 1.0f);
-    float lg = clampf(sg * gain, 0.0f, 1.0f);
-    float lb = clampf(sb * gain, 0.0f, 1.0f);
+    float gain = light_theme ? g_mask_gain_light[mx] : g_mask_gain_dark[mx];
+    float lr = clampf((float)r8 * gain, 0.0f, 1.0f);
+    float lg = clampf((float)g8 * gain, 0.0f, 1.0f);
+    float lb = clampf((float)b8 * gain, 0.0f, 1.0f);
     float l_n = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb;
+    float s = mask_t * 255.0f;
     float cr = clampf(lerpf(l_n, lr, sat), 0.0f, 1.0f);
     float cg = clampf(lerpf(l_n, lg, sat), 0.0f, 1.0f);
     float cb = clampf(lerpf(l_n, lb, sat), 0.0f, 1.0f);
-    out_rgb[0] = (uint8_t)roundf(cr * mask_t * 255.0f);
-    out_rgb[1] = (uint8_t)roundf(cg * mask_t * 255.0f);
-    out_rgb[2] = (uint8_t)roundf(cb * mask_t * 255.0f);
+    out_rgb[0] = (uint8_t)roundf(cr * s);
+    out_rgb[1] = (uint8_t)roundf(cg * s);
+    out_rgb[2] = (uint8_t)roundf(cb * s);
 }
 
 /* Hue-preserving soft highlight shoulder to prevent bloom from crushing saturation to white */
@@ -1231,7 +1250,7 @@ MaError ma_match_grid_fast(const MaWorkField *wf, const MaFontAtlas *atlas,
     }
 
     StillFeatCtx sctx = { .wf = wf, .atlas = atlas, .cfg = cfg, .feats = feats, .cols = cols, .black_gate = black_gate };
-    ma_pool_run(pool, rows, still_feat_worker, &sctx);
+    ma_pool_run_steal(pool, rows, 4, still_feat_worker, &sctx);
 
     for (int gy = 0; gy < rows; gy++) {
         memset(err_next, 0, (size_t)cols * sizeof(float));
@@ -1332,16 +1351,36 @@ typedef struct {
 
 static void bloom_blur_h_worker(void *arg, int y0, int y1, int tid) {
     (void)tid;
-    static const float K[5] = { 0.227027f, 0.194594f, 0.121622f, 0.054054f, 0.016216f };
+    static const float K0 = 0.227027f, K1 = 0.194594f, K2 = 0.121622f, K3 = 0.054054f, K4 = 0.016216f;
     const BloomBlurCtx *c = (const BloomBlurCtx *)arg;
     int w = c->w;
     for (int y = y0; y < y1; y++) {
-        const float *s = c->src + (size_t)y * (size_t)w * 3;
-        float *d = c->dst + (size_t)y * (size_t)w * 3;
-        for (int x = 0; x < w; x++) {
-            float r = s[x * 3 + 0] * K[0];
-            float g = s[x * 3 + 1] * K[0];
-            float b = s[x * 3 + 2] * K[0];
+        const float * restrict s = c->src + (size_t)y * (size_t)w * 3;
+        float * restrict d = c->dst + (size_t)y * (size_t)w * 3;
+        int x_end = (w > 8) ? (w - 4) : 0;
+        int x_beg = (w > 8) ? 4 : w;
+        for (int x = 0; x < x_beg; x++) {
+            float r = s[x * 3 + 0] * K0, g = s[x * 3 + 1] * K0, b = s[x * 3 + 2] * K0;
+            const float K[5] = { K0, K1, K2, K3, K4 };
+            for (int k = 1; k <= 4; k++) {
+                int xl = (x - k >= 0) ? (x - k) : 0;
+                int xr = (x + k < w) ? (x + k) : (w - 1);
+                r += (s[xl * 3 + 0] + s[xr * 3 + 0]) * K[k];
+                g += (s[xl * 3 + 1] + s[xr * 3 + 1]) * K[k];
+                b += (s[xl * 3 + 2] + s[xr * 3 + 2]) * K[k];
+            }
+            d[x * 3 + 0] = r; d[x * 3 + 1] = g; d[x * 3 + 2] = b;
+        }
+        /* Vectorizable branchless interior */
+        for (int x = 4; x < x_end; x++) {
+            const float *p = s + (size_t)x * 3;
+            d[x * 3 + 0] = p[0] * K0 + (p[-3] + p[3]) * K1 + (p[-6] + p[6]) * K2 + (p[-9] + p[9]) * K3 + (p[-12] + p[12]) * K4;
+            d[x * 3 + 1] = p[1] * K0 + (p[-2] + p[4]) * K1 + (p[-5] + p[7]) * K2 + (p[-8] + p[10]) * K3 + (p[-11] + p[13]) * K4;
+            d[x * 3 + 2] = p[2] * K0 + (p[-1] + p[5]) * K1 + (p[-4] + p[8]) * K2 + (p[-7] + p[11]) * K3 + (p[-10] + p[14]) * K4;
+        }
+        for (int x = x_end; x < w && w > 8; x++) {
+            float r = s[x * 3 + 0] * K0, g = s[x * 3 + 1] * K0, b = s[x * 3 + 2] * K0;
+            const float K[5] = { K0, K1, K2, K3, K4 };
             for (int k = 1; k <= 4; k++) {
                 int xl = (x - k >= 0) ? (x - k) : 0;
                 int xr = (x + k < w) ? (x + k) : (w - 1);
@@ -1356,24 +1395,27 @@ static void bloom_blur_h_worker(void *arg, int y0, int y1, int tid) {
 
 static void bloom_blur_v_worker(void *arg, int y0, int y1, int tid) {
     (void)tid;
-    static const float K[5] = { 0.227027f, 0.194594f, 0.121622f, 0.054054f, 0.016216f };
+    static const float K0 = 0.227027f, K1 = 0.194594f, K2 = 0.121622f, K3 = 0.054054f, K4 = 0.016216f;
     const BloomBlurCtx *c = (const BloomBlurCtx *)arg;
     int w = c->w, h = c->h;
+    size_t row_f = (size_t)w * 3;
     for (int y = y0; y < y1; y++) {
-        float *d = c->dst + (size_t)y * (size_t)w * 3;
-        for (int x = 0; x < w; x++) {
-            const float *s0 = c->src + ((size_t)y * (size_t)w + (size_t)x) * 3;
-            float r = s0[0] * K[0], g = s0[1] * K[0], b = s0[2] * K[0];
-            for (int k = 1; k <= 4; k++) {
-                int yt = (y - k >= 0) ? (y - k) : 0;
-                int yb = (y + k < h) ? (y + k) : (h - 1);
-                const float *st = c->src + ((size_t)yt * (size_t)w + (size_t)x) * 3;
-                const float *sb = c->src + ((size_t)yb * (size_t)w + (size_t)x) * 3;
-                r += (st[0] + sb[0]) * K[k];
-                g += (st[1] + sb[1]) * K[k];
-                b += (st[2] + sb[2]) * K[k];
-            }
-            d[x * 3 + 0] = r; d[x * 3 + 1] = g; d[x * 3 + 2] = b;
+        const float * restrict s0 = c->src + (size_t)y * row_f;
+        const float * restrict st1 = c->src + (size_t)((y >= 1) ? y - 1 : 0) * row_f;
+        const float * restrict sb1 = c->src + (size_t)((y + 1 < h) ? y + 1 : h - 1) * row_f;
+        const float * restrict st2 = c->src + (size_t)((y >= 2) ? y - 2 : 0) * row_f;
+        const float * restrict sb2 = c->src + (size_t)((y + 2 < h) ? y + 2 : h - 1) * row_f;
+        const float * restrict st3 = c->src + (size_t)((y >= 3) ? y - 3 : 0) * row_f;
+        const float * restrict sb3 = c->src + (size_t)((y + 3 < h) ? y + 3 : h - 1) * row_f;
+        const float * restrict st4 = c->src + (size_t)((y >= 4) ? y - 4 : 0) * row_f;
+        const float * restrict sb4 = c->src + (size_t)((y + 4 < h) ? y + 4 : h - 1) * row_f;
+        float * restrict d = c->dst + (size_t)y * row_f;
+        for (size_t i = 0; i < row_f; i++) {
+            d[i] = s0[i] * K0
+                 + (st1[i] + sb1[i]) * K1
+                 + (st2[i] + sb2[i]) * K2
+                 + (st3[i] + sb3[i]) * K3
+                 + (st4[i] + sb4[i]) * K4;
         }
     }
 }
@@ -1382,8 +1424,8 @@ static void bloom_blur_mt(MaWorkerPool *pool, float *buf, float *tmp, int w, int
     BloomBlurCtx hctx = { .src = buf, .dst = tmp, .w = w, .h = h };
     BloomBlurCtx vctx = { .src = tmp, .dst = buf, .w = w, .h = h };
     for (int pass = 0; pass < 2; pass++) {
-        ma_pool_run(pool, h, bloom_blur_h_worker, &hctx);
-        ma_pool_run(pool, h, bloom_blur_v_worker, &vctx);
+        ma_pool_run_steal(pool, h, 16, bloom_blur_h_worker, &hctx);
+        ma_pool_run_steal(pool, h, 16, bloom_blur_v_worker, &vctx);
     }
 }
 
@@ -1739,7 +1781,7 @@ MaError ma_render_video_frame(const MaGrid *grid, const MaFontAtlas *atlas,
     }
 
     VideoBlitCtx ctx = { .grid = grid, .atlas = atlas, .cfg = cfg, .vs = vs };
-    ma_pool_run(pool, grid->rows, video_blit_row_worker, &ctx);
+    ma_pool_run_steal(pool, grid->rows, 4, video_blit_row_worker, &ctx);
 
     if (vs->out_buf != vs->clean_buf) {
         size_t ch = vs->out_is_gray ? 1 : 3;
@@ -1769,9 +1811,9 @@ MaError ma_render_video_frame(const MaGrid *grid, const MaFontAtlas *atlas,
                     .amt = cfg->bloom * 0.75f,
                     .W = W, .H = H, .bw = bw, .bh = bh
                 };
-                ma_pool_run(pool, bh, video_bloom_down_worker, &bctx);
+                ma_pool_run_steal(pool, bh, 16, video_bloom_down_worker, &bctx);
                 bloom_blur_mt(pool, vs->bloom_lo, vs->bloom_tmp, bw, bh);
-                ma_pool_run(pool, H, video_bloom_apply_worker, &bctx);
+                ma_pool_run_steal(pool, H, 16, video_bloom_apply_worker, &bctx);
             }
         }
         if (!vs->out_is_gray && cfg->vignette > 0.005f) {
@@ -2165,19 +2207,503 @@ static void resolve_focus(const MaConfig *cfg, float *fx, float *fy) {
     if (cfg->focus_y >= 0.0f && cfg->focus_y <= 1.0f) *fy = cfg->focus_y;
 }
 
-MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
-                         MaImage *out, MaStats *stats) {
-    if (!src || !src->rgba || src->width <= 0 || src->height <= 0 || !cfg || !out) {
+/* ---------- Parallel Fused-BGRA Renderer + Reusable MaSession ---------- */
+
+typedef struct {
+    const MaGrid *grid;
+    const MaFontAtlas *atlas;
+    const MaConfig *cfg;
+    const MaRenderCache *rc;
+    const uint8_t *px_rgb;     /* 3-byte RGB per grid pixel, or NULL */
+    const uint8_t *px_rgba;    /* 4-byte RGBA exact 1:1 source, or NULL */
+    float *lin_buf;            /* W*H*3 linear float canvas (when need_fx) */
+    float *bloom_lo;           /* bw*bh*3 */
+    uint8_t *out_buf;          /* W*H*4 (RGBA or BGRA) */
+    int W, H, bw, bh, grid_w;
+    bool use_mask;
+    bool use_cell_rgb;
+    bool light_theme;
+    bool out_bgra;
+    float color_sat;
+    float bg_lr, bg_lg, bg_lb;
+    float toe, amt, vig;
+} StillRenderMtCtx;
+
+static void still_blit_srgb_worker(void *arg, int gy0, int gy1, int tid) {
+    (void)tid;
+    const StillRenderMtCtx *c = (const StillRenderMtCtx *)arg;
+    const MaGrid *grid = c->grid;
+    const MaFontAtlas *atlas = c->atlas;
+    const MaRenderCache *rc = c->rc;
+    int W = c->W, H = c->H, cw = grid->cell_w, ch = grid->cell_h, cols = grid->cols;
+    int c0 = c->out_bgra ? 2 : 0;
+    int c2 = c->out_bgra ? 0 : 2;
+    uint8_t bgr0 = grid->bg[0], bgg0 = grid->bg[1], bgb0 = grid->bg[2];
+    int px_stride = c->px_rgba ? 4 : 3;
+    const uint8_t *px_base = c->px_rgba ? c->px_rgba : c->px_rgb;
+
+    for (int gy = gy0; gy < gy1; gy++) {
+        int y0 = grid->pad_y + gy * ch;
+        /* Initialize full cell strip rows to bg color */
+        for (int cy = 0; cy < ch; cy++) {
+            int py = y0 + cy;
+            if (py < 0 || py >= H) continue;
+            uint8_t *dst = c->out_buf + (size_t)py * (size_t)W * 4;
+            for (int x = 0; x < W; x++) {
+                dst[x * 4 + c0] = bgr0;
+                dst[x * 4 + 1]  = bgg0;
+                dst[x * 4 + c2] = bgb0;
+                dst[x * 4 + 3]  = 255;
+            }
+        }
+        for (int gx = 0; gx < cols; gx++) {
+            const MaGridCell *cell = &grid->cells[(size_t)gy * (size_t)cols + (size_t)gx];
+            if (cell->codepoint == ' ' || cell->intensity == 0) continue;
+            const uint8_t *bmp = atlas->glyphs[cell->glyph_idx].bitmap;
+            if (!bmp) continue;
+            int x0 = grid->pad_x + gx * cw;
+            float fg_lr = c->use_cell_rgb ? rc->s2l[cell->r] : 0.0f;
+            float fg_lg = c->use_cell_rgb ? rc->s2l[cell->g] : 0.0f;
+            float fg_lb = c->use_cell_rgb ? rc->s2l[cell->b] : 0.0f;
+            float mask_t = 0.48f + 0.52f * ((float)cell->intensity * (1.0f / 255.0f));
+            for (int cy = 0; cy < ch; cy++) {
+                int py = y0 + cy;
+                if (py < 0 || py >= H) continue;
+                const uint8_t *brow = bmp + (size_t)cy * (size_t)cw;
+                const uint8_t *prgb = c->use_mask
+                    ? (px_base + ((size_t)(gy * ch + cy) * (size_t)c->grid_w + (size_t)(gx * cw)) * (size_t)px_stride)
+                    : NULL;
+                uint8_t *dst = c->out_buf + ((size_t)py * (size_t)W + (size_t)x0) * 4;
+                int max_cx = (x0 + cw <= W) ? cw : (W - x0);
+                for (int cx = 0; cx < max_cx; cx++) {
+                    if (x0 + cx < 0) continue;
+                    uint8_t a = brow[cx];
+                    if (a == 0) continue;
+                    if (c->use_mask) {
+                        uint8_t mrgb[3];
+                        const uint8_t *sp = prgb + (size_t)cx * (size_t)px_stride;
+                        lift_mask_pixel_rgb(sp[0], sp[1], sp[2], grid->bg, c->light_theme, mask_t, c->color_sat, mrgb);
+                        float af = (float)a * (1.0f / 255.0f);
+                        float lr = lerpf(c->bg_lr, rc->s2l[mrgb[0]], af);
+                        float lg = lerpf(c->bg_lg, rc->s2l[mrgb[1]], af);
+                        float lb = lerpf(c->bg_lb, rc->s2l[mrgb[2]], af);
+                        dst[cx * 4 + c0] = rc->l2s[(int)(clampf(lr, 0.0f, 1.0f) * 4095.0f)];
+                        dst[cx * 4 + 1]  = rc->l2s[(int)(clampf(lg, 0.0f, 1.0f) * 4095.0f)];
+                        dst[cx * 4 + c2] = rc->l2s[(int)(clampf(lb, 0.0f, 1.0f) * 4095.0f)];
+                    } else if (c->use_cell_rgb) {
+                        float af = (float)a * (1.0f / 255.0f);
+                        float lr = lerpf(c->bg_lr, fg_lr, af);
+                        float lg = lerpf(c->bg_lg, fg_lg, af);
+                        float lb = lerpf(c->bg_lb, fg_lb, af);
+                        dst[cx * 4 + c0] = rc->l2s[(int)(clampf(lr, 0.0f, 1.0f) * 4095.0f)];
+                        dst[cx * 4 + 1]  = rc->l2s[(int)(clampf(lg, 0.0f, 1.0f) * 4095.0f)];
+                        dst[cx * 4 + c2] = rc->l2s[(int)(clampf(lb, 0.0f, 1.0f) * 4095.0f)];
+                    } else {
+                        const uint8_t *rgb = rc->srgb[cell->intensity][a];
+                        dst[cx * 4 + c0] = rgb[0];
+                        dst[cx * 4 + 1]  = rgb[1];
+                        dst[cx * 4 + c2] = rgb[2];
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void still_blit_lin_worker(void *arg, int gy0, int gy1, int tid) {
+    (void)tid;
+    const StillRenderMtCtx *c = (const StillRenderMtCtx *)arg;
+    const MaGrid *grid = c->grid;
+    const MaFontAtlas *atlas = c->atlas;
+    const MaRenderCache *rc = c->rc;
+    int W = c->W, H = c->H, cw = grid->cell_w, ch = grid->cell_h, cols = grid->cols;
+    float bg_lr = c->bg_lr, bg_lg = c->bg_lg, bg_lb = c->bg_lb;
+    int px_stride = c->px_rgba ? 4 : 3;
+    const uint8_t *px_base = c->px_rgba ? c->px_rgba : c->px_rgb;
+
+    for (int gy = gy0; gy < gy1; gy++) {
+        int y0 = grid->pad_y + gy * ch;
+        /* Clear this cell strip inside L2 cache right before glyph compositing */
+        for (int cy = 0; cy < ch; cy++) {
+            int py = y0 + cy;
+            if (py < 0 || py >= H) continue;
+            float *dst = c->lin_buf + (size_t)py * (size_t)W * 3;
+            for (int x = 0; x < W; x++) {
+                dst[x * 3 + 0] = bg_lr;
+                dst[x * 3 + 1] = bg_lg;
+                dst[x * 3 + 2] = bg_lb;
+            }
+        }
+        for (int gx = 0; gx < cols; gx++) {
+            const MaGridCell *cell = &grid->cells[(size_t)gy * (size_t)cols + (size_t)gx];
+            if (cell->codepoint == ' ' || cell->intensity == 0) continue;
+            const uint8_t *bmp = atlas->glyphs[cell->glyph_idx].bitmap;
+            if (!bmp) continue;
+            int x0 = grid->pad_x + gx * cw;
+            float fg_lr = rc->s2l[cell->r], fg_lg = rc->s2l[cell->g], fg_lb = rc->s2l[cell->b];
+            float mask_t = 0.48f + 0.52f * ((float)cell->intensity * (1.0f / 255.0f));
+            for (int cy = 0; cy < ch; cy++) {
+                int py = y0 + cy;
+                if (py < 0 || py >= H) continue;
+                const uint8_t *brow = bmp + (size_t)cy * (size_t)cw;
+                const uint8_t *prgb = c->use_mask
+                    ? (px_base + ((size_t)(gy * ch + cy) * (size_t)c->grid_w + (size_t)(gx * cw)) * (size_t)px_stride)
+                    : NULL;
+                float *dst = c->lin_buf + ((size_t)py * (size_t)W + (size_t)x0) * 3;
+                int max_cx = (x0 + cw <= W) ? cw : (W - x0);
+                for (int cx = 0; cx < max_cx; cx++) {
+                    if (x0 + cx < 0) continue;
+                    uint8_t a = brow[cx];
+                    if (a == 0) continue;
+                    float af = (float)a * (1.0f / 255.0f);
+                    if (c->use_mask) {
+                        uint8_t mrgb[3];
+                        const uint8_t *sp = prgb + (size_t)cx * (size_t)px_stride;
+                        lift_mask_pixel_rgb(sp[0], sp[1], sp[2], grid->bg, c->light_theme, mask_t, c->color_sat, mrgb);
+                        dst[cx * 3 + 0] = lerpf(bg_lr, rc->s2l[mrgb[0]], af);
+                        dst[cx * 3 + 1] = lerpf(bg_lg, rc->s2l[mrgb[1]], af);
+                        dst[cx * 3 + 2] = lerpf(bg_lb, rc->s2l[mrgb[2]], af);
+                    } else {
+                        dst[cx * 3 + 0] = lerpf(bg_lr, fg_lr, af);
+                        dst[cx * 3 + 1] = lerpf(bg_lg, fg_lg, af);
+                        dst[cx * 3 + 2] = lerpf(bg_lb, fg_lb, af);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void still_bloom_down_worker(void *arg, int by0, int by1, int tid) {
+    (void)tid;
+    const StillRenderMtCtx *c = (const StillRenderMtCtx *)arg;
+    int W = c->W, H = c->H, bw = c->bw;
+    float bg_lr = c->bg_lr, bg_lg = c->bg_lg, bg_lb = c->bg_lb, toe = c->toe;
+    const float * restrict lin = c->lin_buf;
+    float * restrict lo = c->bloom_lo;
+    for (int by = by0; by < by1; by++) {
+        int y0 = by * 2, y1 = (y0 + 1 < H) ? (y0 + 1) : y0;
+        const float * restrict r0 = lin + (size_t)y0 * (size_t)W * 3;
+        const float * restrict r1 = lin + (size_t)y1 * (size_t)W * 3;
+        float * restrict d = lo + (size_t)by * (size_t)bw * 3;
+        for (int bx = 0; bx < bw; bx++) {
+            int x0 = bx * 2, x1 = (x0 + 1 < W) ? (x0 + 1) : x0;
+            size_t a = (size_t)x0 * 3, b = (size_t)x1 * 3;
+            float gr = 0.25f * (r0[a + 0] + r0[b + 0] + r1[a + 0] + r1[b + 0]) - bg_lr - toe;
+            float gg = 0.25f * (r0[a + 1] + r0[b + 1] + r1[a + 1] + r1[b + 1]) - bg_lg - toe;
+            float gb = 0.25f * (r0[a + 2] + r0[b + 2] + r1[a + 2] + r1[b + 2]) - bg_lb - toe;
+            d[bx * 3 + 0] = (gr > 0.0f) ? gr : 0.0f;
+            d[bx * 3 + 1] = (gg > 0.0f) ? gg : 0.0f;
+            d[bx * 3 + 2] = (gb > 0.0f) ? gb : 0.0f;
+        }
+    }
+}
+
+/* Fused bloom composite + optional vignette + linear->sRGB + direct RGBA/BGRA output */
+static void still_bloom_to_out_worker(void *arg, int y0, int y1, int tid) {
+    (void)tid;
+    const StillRenderMtCtx *c = (const StillRenderMtCtx *)arg;
+    int W = c->W, H = c->H, bw = c->bw, bh = c->bh;
+    int c0 = c->out_bgra ? 2 : 0;
+    int c2 = c->out_bgra ? 0 : 2;
+    const uint8_t *l2s = c->rc->l2s;
+    const float * restrict lin = c->lin_buf;
+    const float * restrict lo = c->bloom_lo;
+    float amt = c->amt;
+    bool has_bloom = (lo != NULL && amt > 0.001f);
+    bool has_vig = (c->vig > 0.005f);
+    float half_w = 0.5f * W, half_h = 0.5f * H;
+
+    for (int y = y0; y < y1; y++) {
+        int by = y >> 1;
+        if (by >= bh) by = bh - 1;
+        const float * restrict lor = has_bloom ? (lo + (size_t)by * (size_t)bw * 3) : NULL;
+        const float * restrict src = lin + (size_t)y * (size_t)W * 3;
+        uint8_t * restrict dst = c->out_buf + (size_t)y * (size_t)W * 4;
+        float dy = has_vig ? (((float)y + 0.5f - half_h) / half_h) : 0.0f;
+        float dy2 = dy * dy;
+        for (int x = 0; x < W; x++) {
+            float lr = src[x * 3 + 0];
+            float lg = src[x * 3 + 1];
+            float lb = src[x * 3 + 2];
+            if (has_bloom) {
+                int bx = x >> 1;
+                if (bx >= bw) bx = bw - 1;
+                float gr = lor[bx * 3 + 0];
+                float gg = lor[bx * 3 + 1];
+                float gb = lor[bx * 3 + 2];
+                if (gr + gg + gb > 1e-4f) {
+                    add_bloom_hue_safe(&lr, &lg, &lb, gr, gg, gb, amt);
+                }
+            }
+            if (has_vig) {
+                float dx = ((float)x + 0.5f - half_w) / half_w;
+                float r2 = (dx * dx + dy2) * 0.5f;
+                float fade = clampf(1.0f - c->vig * 0.55f * powf(r2, 1.3f), 0.25f, 1.0f);
+                lr = lerpf(c->bg_lr, lr, fade);
+                lg = lerpf(c->bg_lg, lg, fade);
+                lb = lerpf(c->bg_lb, lb, fade);
+            }
+            dst[x * 4 + c0] = l2s[(int)(clampf(lr, 0.0f, 1.0f) * 4095.0f)];
+            dst[x * 4 + 1]  = l2s[(int)(clampf(lg, 0.0f, 1.0f) * 4095.0f)];
+            dst[x * 4 + c2] = l2s[(int)(clampf(lb, 0.0f, 1.0f) * 4095.0f)];
+            dst[x * 4 + 3]  = 255;
+        }
+    }
+}
+
+static void render_image_mt(MaWorkerPool *pool, const MaGrid *grid, const MaFontAtlas *atlas,
+                            const MaConfig *cfg, const MaRenderCache *rc,
+                            const uint8_t *px_rgb, const uint8_t *px_rgba,
+                            float *lin_buf, float *bloom_lo, float *bloom_tmp,
+                            uint8_t *out_buf, bool out_bgra) {
+    init_pow_luts();
+    int W = grid->out_w, H = grid->out_h;
+    int c0 = out_bgra ? 2 : 0, c2 = out_bgra ? 0 : 2;
+    bool use_mask = (cfg->color_mode == MA_COLOR_MASK && (px_rgb != NULL || px_rgba != NULL));
+    float fg_l = (0.2126f * cfg->fg[0] + 0.7152f * cfg->fg[1] + 0.0722f * cfg->fg[2]) / 255.0f;
+    float bg_l = (0.2126f * cfg->bg[0] + 0.7152f * cfg->bg[1] + 0.0722f * cfg->bg[2]) / 255.0f;
+    bool need_lin = (cfg->bloom > 0.005f || cfg->vignette > 0.005f) && lin_buf != NULL;
+    int bw = (W + 1) >> 1, bh = (H + 1) >> 1;
+
+    StillRenderMtCtx ctx = {
+        .grid = grid, .atlas = atlas, .cfg = cfg, .rc = rc,
+        .px_rgb = px_rgb, .px_rgba = px_rgba,
+        .lin_buf = lin_buf, .bloom_lo = bloom_lo, .out_buf = out_buf,
+        .W = W, .H = H, .bw = bw, .bh = bh, .grid_w = grid->cols * grid->cell_w,
+        .use_mask = use_mask, .use_cell_rgb = (cfg->color_mode != MA_COLOR_NONE),
+        .light_theme = (fg_l < bg_l), .out_bgra = out_bgra,
+        .color_sat = use_mask ? resolve_color_sat(cfg) : 0.0f,
+        .bg_lr = rc->s2l[grid->bg[0]], .bg_lg = rc->s2l[grid->bg[1]], .bg_lb = rc->s2l[grid->bg[2]],
+        .toe = 0.04f, .amt = cfg->bloom * 0.75f,
+        .vig = clampf(cfg->vignette, 0.0f, 1.0f),
+    };
+
+    if (!need_lin) {
+        /* Clear top/bottom padding strips if any */
+        if (grid->pad_y > 0) {
+            for (int y = 0; y < grid->pad_y && y < H; y++) {
+                uint8_t *dst = out_buf + (size_t)y * (size_t)W * 4;
+                for (int x = 0; x < W; x++) {
+                    dst[x * 4 + c0] = grid->bg[0]; dst[x * 4 + 1] = grid->bg[1];
+                    dst[x * 4 + c2] = grid->bg[2]; dst[x * 4 + 3] = 255;
+                }
+            }
+        }
+        int bot0 = grid->pad_y + grid->rows * grid->cell_h;
+        for (int y = bot0; y < H; y++) {
+            uint8_t *dst = out_buf + (size_t)y * (size_t)W * 4;
+            for (int x = 0; x < W; x++) {
+                dst[x * 4 + c0] = grid->bg[0]; dst[x * 4 + 1] = grid->bg[1];
+                dst[x * 4 + c2] = grid->bg[2]; dst[x * 4 + 3] = 255;
+            }
+        }
+        ma_pool_run_steal(pool, grid->rows, 4, still_blit_srgb_worker, &ctx);
+    } else {
+        /* Clear top/bottom padding strips inside lin_buf */
+        if (grid->pad_y > 0) {
+            for (int y = 0; y < grid->pad_y && y < H; y++) {
+                float *dst = lin_buf + (size_t)y * (size_t)W * 3;
+                for (int x = 0; x < W; x++) {
+                    dst[x * 3 + 0] = ctx.bg_lr; dst[x * 3 + 1] = ctx.bg_lg; dst[x * 3 + 2] = ctx.bg_lb;
+                }
+            }
+        }
+        int bot0 = grid->pad_y + grid->rows * grid->cell_h;
+        for (int y = bot0; y < H; y++) {
+            float *dst = lin_buf + (size_t)y * (size_t)W * 3;
+            for (int x = 0; x < W; x++) {
+                dst[x * 3 + 0] = ctx.bg_lr; dst[x * 3 + 1] = ctx.bg_lg; dst[x * 3 + 2] = ctx.bg_lb;
+            }
+        }
+        ma_pool_run_steal(pool, grid->rows, 4, still_blit_lin_worker, &ctx);
+        if (cfg->bloom > 0.005f && bloom_lo && bloom_tmp) {
+            ma_pool_run_steal(pool, bh, 16, still_bloom_down_worker, &ctx);
+            bloom_blur_mt(pool, bloom_lo, bloom_tmp, bw, bh);
+        } else {
+            ctx.bloom_lo = NULL;
+        }
+        ma_pool_run_steal(pool, H, 16, still_bloom_to_out_worker, &ctx);
+    }
+
+    if (cfg->grain > 0.005f) {
+        size_t npx = (size_t)W * (size_t)H;
+        uint32_t rng = 0x19582026u;
+        int amp = (int)roundf(clampf(cfg->grain, 0.0f, 1.0f) * 20.0f);
+        if (amp > 0) {
+            for (size_t i = 0; i < npx; i++) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                int delta = (int)(rng % (uint32_t)(2 * amp + 1)) - amp;
+                for (int c = 0; c < 3; c++) {
+                    int v = (int)out_buf[i * 4 + c] + delta;
+                    out_buf[i * 4 + c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    const CellFeat *feats;
+    const MaFontAtlas *atlas;
+    const MaConfig *cfg;
+    const MaWorkField *wf;
+    MaRenderMode rmode;
+    const int *calm_idx;
+    int n_calm;
+    float black_gate;
+    int cols;
+    MaGridCell *cells;
+} FastMatchCtx;
+
+static void fast_match_row_worker(void *arg, int gy0, int gy1, int tid) {
+    (void)tid;
+    const FastMatchCtx *c = (const FastMatchCtx *)arg;
+    bool color_on = (c->cfg->color_mode != MA_COLOR_NONE && c->wf->cell_rgb != NULL);
+    float sat = color_on ? resolve_color_sat(c->cfg) : 0.0f;
+    for (int gy = gy0; gy < gy1; gy++) {
+        for (int gx = 0; gx < c->cols; gx++) {
+            size_t idx = (size_t)gy * (size_t)c->cols + (size_t)gx;
+            const CellFeat *f = &c->feats[idx];
+            MaGridCell *out_cell = &c->cells[idx];
+            match_one_cell(f, c->atlas, c->cfg, c->rmode, c->wf->light_theme,
+                           gx, gy, f->t_raw, c->black_gate, c->calm_idx, c->n_calm,
+                           out_cell, NULL, NULL, NULL, NULL);
+            if (color_on) {
+                uint8_t c_rgb[3];
+                stylize_cell_color(c->wf->cell_rgb + idx * 3, c->cfg, c->wf->light_theme,
+                                   out_cell->intensity, sat, c_rgb);
+                out_cell->r = c_rgb[0];
+                out_cell->g = c_rgb[1];
+                out_cell->b = c_rgb[2];
+            }
+        }
+    }
+}
+
+struct MaSession {
+    MaWorkerPool *pool;
+    /* Cached atlas */
+    bool atlas_valid;
+    MaFontAtlas atlas;
+    char atlas_font[512];
+    int atlas_px_size;
+    float atlas_line_height;
+    MaCharsetPreset atlas_charset;
+    char atlas_custom[512];
+    /* Cached render LUTs */
+    bool rc_valid;
+    MaRenderCache rc;
+    uint8_t rc_fg[3];
+    uint8_t rc_bg[3];
+    bool rc_need_fx;
+    /* Reusable preprocess buffers (capacity in pixels) */
+    size_t grid_cap;
+    float *wf_buf[10];
+    size_t cells_cap;
+    MaGridCell *cells;
+    CellFeat *feats;
+    uint8_t *still_rgb;
+    size_t px_rgb_cap;
+    uint8_t *still_px_rgb;
+    size_t cols_cap;
+    float *err_curr;
+    float *err_next;
+    /* Reusable render buffers */
+    size_t out_cap;
+    uint8_t *out_buf;
+    size_t lin_cap;
+    float *lin_buf;
+    size_t bloom_cap;
+    float *bloom_lo;
+    float *bloom_tmp;
+};
+
+MaSession *ma_session_create(int threads) {
+    init_pow_luts();
+    MaSession *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->pool = ma_pool_create(threads);
+    if (!s->pool) { free(s); return NULL; }
+    return s;
+}
+
+void ma_session_destroy(MaSession *s) {
+    if (!s) return;
+    if (s->atlas_valid) ma_font_atlas_free(&s->atlas);
+    for (int i = 0; i < 10; i++) free(s->wf_buf[i]);
+    free(s->cells);
+    free(s->feats);
+    free(s->still_rgb);
+    free(s->still_px_rgb);
+    free(s->err_curr);
+    free(s->err_next);
+    free(s->out_buf);
+    free(s->lin_buf);
+    free(s->bloom_lo);
+    free(s->bloom_tmp);
+    ma_pool_destroy(s->pool);
+    free(s);
+}
+
+static bool session_ensure_atlas(MaSession *s, const MaConfig *cfg, int out_w, MaError *err_out) {
+    const char *fn = cfg->font_name ? cfg->font_name : "";
+    const char *cc = cfg->custom_chars ? cfg->custom_chars : "";
+    int px_size = (cfg->font_size > 0) ? cfg->font_size : 14;
+    if (cfg->cols > 0) {
+        int charset_cnt = 0;
+        uint32_t *cps = ma_build_charset(cfg->charset, cfg->custom_chars, &charset_cnt);
+        if (!cps) { *err_out = MA_ERR_MEM; return false; }
+        MaFontAtlas probe = {0};
+        MaError e = ma_font_build_atlas(cfg, 20, cps, charset_cnt, &probe);
+        free(cps);
+        if (e != MA_OK) { *err_out = e; return false; }
+        double cw_ratio = (double)probe.cell_w / 20.0;
+        ma_font_atlas_free(&probe);
+        px_size = (int)round(((double)out_w / (double)cfg->cols) / cw_ratio);
+        if (px_size < 5) px_size = 5;
+        if (px_size > 96) px_size = 96;
+    }
+
+    if (s->atlas_valid &&
+        s->atlas_px_size == px_size &&
+        fabsf(s->atlas_line_height - cfg->line_height) < 1e-4f &&
+        s->atlas_charset == cfg->charset &&
+        strcmp(s->atlas_font, fn) == 0 &&
+        strcmp(s->atlas_custom, cc) == 0) {
+        return true;
+    }
+
+    int charset_cnt = 0;
+    uint32_t *cps = ma_build_charset(cfg->charset, cfg->custom_chars, &charset_cnt);
+    if (!cps) { *err_out = MA_ERR_MEM; return false; }
+    MaFontAtlas next = {0};
+    MaError e = ma_font_build_atlas(cfg, px_size, cps, charset_cnt, &next);
+    free(cps);
+    if (e != MA_OK) { *err_out = e; return false; }
+
+    if (s->atlas_valid) ma_font_atlas_free(&s->atlas);
+    s->atlas = next;
+    s->atlas_valid = true;
+    s->atlas_px_size = px_size;
+    s->atlas_line_height = cfg->line_height;
+    s->atlas_charset = cfg->charset;
+    snprintf(s->atlas_font, sizeof(s->atlas_font), "%s", fn);
+    snprintf(s->atlas_custom, sizeof(s->atlas_custom), "%s", cc);
+    return true;
+}
+
+static MaError session_render_inner(MaSession *s, const MaImage *src, const MaConfig *cfg,
+                                    bool out_bgra, bool fast_match,
+                                    const uint8_t **out_ptr, int *out_w_p, int *out_h_p,
+                                    MaStats *stats) {
+    if (!s || !src || !src->rgba || src->width <= 0 || src->height <= 0 || !cfg || !out_ptr) {
         return MA_ERR_ARG;
     }
-    memset(out, 0, sizeof(*out));
     if (stats) memset(stats, 0, sizeof(*stats));
-
     double t_start = ma_now_ms();
-    MaError err = MA_OK;
 
-    int out_w = cfg->width;
-    int out_h = cfg->height;
+    int out_w = cfg->width, out_h = cfg->height;
     if (out_w <= 0 || out_h <= 0) {
         int dw = 1920, dh = 1080;
         ma_detect_screen_size(&dw, &dh);
@@ -2185,88 +2711,224 @@ MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
         if (out_h <= 0) out_h = dh;
     }
 
-    int charset_cnt = 0;
-    uint32_t *cps = ma_build_charset(cfg->charset, cfg->custom_chars, &charset_cnt);
-    if (!cps) return MA_ERR_MEM;
+    MaError err = MA_OK;
+    if (!session_ensure_atlas(s, cfg, out_w, &err)) return err;
 
-    int px_size = (cfg->font_size > 0) ? cfg->font_size : 14;
-    MaFontAtlas atlas = {0};
-    if (cfg->cols > 0) {
-        MaFontAtlas probe = {0};
-        err = ma_font_build_atlas(cfg, 20, cps, charset_cnt, &probe);
-        if (err != MA_OK) { free(cps); return err; }
-        double cw_ratio = (double)probe.cell_w / 20.0;
-        ma_font_atlas_free(&probe);
-        double target_cw = (double)out_w / (double)cfg->cols;
-        px_size = (int)round(target_cw / cw_ratio);
-        if (px_size < 5) px_size = 5;
-        if (px_size > 96) px_size = 96;
-    }
-
-    err = ma_font_build_atlas(cfg, px_size, cps, charset_cnt, &atlas);
-    free(cps);
-    if (err != MA_OK) return err;
-
-    int cols = out_w / atlas.cell_w;
-    int rows = out_h / atlas.cell_h;
-    if (cols < 4 || rows < 4) {
-        ma_font_atlas_free(&atlas);
-        return MA_ERR_ARG;
-    }
-    int grid_w = cols * atlas.cell_w;
-    int grid_h = rows * atlas.cell_h;
+    int cols = out_w / s->atlas.cell_w;
+    int rows = out_h / s->atlas.cell_h;
+    if (cols < 4 || rows < 4) return MA_ERR_ARG;
+    int grid_w = cols * s->atlas.cell_w;
+    int grid_h = rows * s->atlas.cell_h;
     int pad_x = (out_w - grid_w) / 2;
     int pad_y = (out_h - grid_h) / 2;
+
+    size_t gpx = (size_t)grid_w * (size_t)grid_h;
+    size_t ncells = (size_t)cols * (size_t)rows;
+    size_t opx = (size_t)out_w * (size_t)out_h;
+    int bw = (out_w + 1) >> 1, bh = (out_h + 1) >> 1;
+    size_t bpx = (size_t)bw * (size_t)bh;
+
+    if (gpx > s->grid_cap) {
+        for (int i = 0; i < 10; i++) {
+            float *np = realloc(s->wf_buf[i], gpx * sizeof(float));
+            if (!np) return MA_ERR_MEM;
+            s->wf_buf[i] = np;
+        }
+        s->grid_cap = gpx;
+    }
+    if (ncells > s->cells_cap) {
+        MaGridCell *nc = realloc(s->cells, ncells * sizeof(MaGridCell));
+        CellFeat *nf = realloc(s->feats, ncells * sizeof(CellFeat));
+        uint8_t *nr = realloc(s->still_rgb, ncells * 3);
+        if (!nc || !nf || !nr) {
+            if (nc) s->cells = nc;
+            if (nf) s->feats = nf;
+            if (nr) s->still_rgb = nr;
+            return MA_ERR_MEM;
+        }
+        s->cells = nc; s->feats = nf; s->still_rgb = nr;
+        s->cells_cap = ncells;
+    }
+    if ((size_t)cols > s->cols_cap) {
+        float *ec = realloc(s->err_curr, (size_t)cols * sizeof(float));
+        float *en = realloc(s->err_next, (size_t)cols * sizeof(float));
+        if (!ec || !en) {
+            if (ec) s->err_curr = ec;
+            if (en) s->err_next = en;
+            return MA_ERR_MEM;
+        }
+        s->err_curr = ec; s->err_next = en;
+        s->cols_cap = (size_t)cols;
+    }
+    bool need_fx = (cfg->bloom > 0.005f || cfg->vignette > 0.005f);
+    if (opx > s->out_cap) {
+        uint8_t *ob = realloc(s->out_buf, opx * 4);
+        if (!ob) return MA_ERR_MEM;
+        s->out_buf = ob;
+        s->out_cap = opx;
+    }
+    if (need_fx && opx > s->lin_cap) {
+        float *lb = realloc(s->lin_buf, opx * 3 * sizeof(float));
+        if (!lb) return MA_ERR_MEM;
+        s->lin_buf = lb;
+        s->lin_cap = opx;
+    }
+    if (cfg->bloom > 0.005f && bpx > s->bloom_cap) {
+        float *bl = realloc(s->bloom_lo, bpx * 3 * sizeof(float));
+        float *bt = realloc(s->bloom_tmp, bpx * 3 * sizeof(float));
+        if (!bl || !bt) {
+            if (bl) s->bloom_lo = bl;
+            if (bt) s->bloom_tmp = bt;
+            return MA_ERR_MEM;
+        }
+        s->bloom_lo = bl; s->bloom_tmp = bt;
+        s->bloom_cap = bpx;
+    }
+
+    if (!s->rc_valid ||
+        memcmp(s->rc_fg, cfg->fg, 3) != 0 ||
+        memcmp(s->rc_bg, cfg->bg, 3) != 0 ||
+        s->rc_need_fx != need_fx) {
+        ma_render_cache_init(&s->rc, cfg);
+        memcpy(s->rc_fg, cfg->fg, 3);
+        memcpy(s->rc_bg, cfg->bg, 3);
+        s->rc_need_fx = need_fx;
+        s->rc_valid = true;
+    }
 
     float fx = 0.5f, fy = 0.5f;
     resolve_focus(cfg, &fx, &fy);
 
     double t1 = ma_now_ms();
-    MaWorkerPool *pool = ma_pool_create(cfg->threads);
     MaWorkField wf = {0};
-    err = ma_preprocess_work(src, cfg, grid_w, grid_h, fx, fy, pool, NULL, &wf);
-    uint8_t *still_rgb = NULL;
-    uint8_t *still_px_rgb = NULL;
-    if (err == MA_OK && cfg->color_mode != MA_COLOR_NONE) {
-        still_rgb = malloc((size_t)cols * (size_t)rows * 3);
-        if (still_rgb) {
-            ma_sample_still_cell_rgb(src, cfg, grid_w, grid_h, fx, fy,
-                                     cols, rows, atlas.cell_w, atlas.cell_h, still_rgb);
-            wf.cell_rgb = still_rgb;
-        }
+    float *use_jxx = (cfg->mode == MA_MODE_TONAL) ? NULL : s->wf_buf[4];
+    float *use_jxy = (cfg->mode == MA_MODE_TONAL) ? NULL : s->wf_buf[5];
+    float *use_jyy = (cfg->mode == MA_MODE_TONAL) ? NULL : s->wf_buf[6];
+    err = ma_preprocess_still_bufs(src, cfg, grid_w, grid_h, fx, fy, s->pool,
+                                   s->wf_buf[0], s->wf_buf[1], s->wf_buf[2], s->wf_buf[3],
+                                   use_jxx, use_jxy, use_jyy,
+                                   s->wf_buf[7], s->wf_buf[8], s->wf_buf[9], &wf);
+    if (err != MA_OK) return err;
+
+    const uint8_t *px_rgb = NULL;
+    const uint8_t *px_rgba = NULL;
+    if (cfg->color_mode != MA_COLOR_NONE) {
+        ma_sample_still_cell_rgb_mt(s->pool, src, cfg, grid_w, grid_h, fx, fy,
+                                    cols, rows, s->atlas.cell_w, s->atlas.cell_h, s->still_rgb);
+        wf.cell_rgb = s->still_rgb;
         if (cfg->color_mode == MA_COLOR_MASK) {
-            still_px_rgb = malloc((size_t)grid_w * (size_t)grid_h * 3);
-            if (still_px_rgb) {
-                ma_sample_still_px_rgb(src, cfg, grid_w, grid_h, fx, fy, still_px_rgb);
+            if (src->width == grid_w && src->height == grid_h && cfg->fit != MA_FIT_CONTAIN) {
+                /* Exact 1:1 zero-copy fast path: read directly from source RGBA */
+                px_rgba = src->rgba;
+            } else {
+                if (gpx > s->px_rgb_cap) {
+                    uint8_t *np = realloc(s->still_px_rgb, gpx * 3);
+                    if (!np) return MA_ERR_MEM;
+                    s->still_px_rgb = np;
+                    s->px_rgb_cap = gpx;
+                }
+                ma_sample_still_px_rgb_mt(s->pool, src, cfg, grid_w, grid_h, fx, fy, s->still_px_rgb);
+                px_rgb = s->still_px_rgb;
             }
         }
     }
     double t2 = ma_now_ms();
-    if (err != MA_OK) {
-        free(still_rgb);
-        free(still_px_rgb);
-        ma_pool_destroy(pool);
-        ma_font_atlas_free(&atlas);
-        return err;
-    }
 
-    MaGrid grid = {0};
-    err = ma_match_grid_fast(&wf, &atlas, cfg, cols, rows, pad_x, pad_y, out_w, out_h, pool, NULL, &grid);
-    double t3 = ma_now_ms();
+    /* Matching (reusing session cells/feats/err buffers) */
     MaRenderMode rmode = wf.resolved_mode;
-    free(still_rgb);
-    ma_work_field_free(&wf);
-    ma_pool_destroy(pool);
-    if (err != MA_OK) {
-        free(still_px_rgb);
-        ma_font_atlas_free(&atlas);
-        return err;
+    bool pure_binary = (rmode == MA_MODE_PURE);
+    bool tonal_only  = (rmode == MA_MODE_TONAL);
+    int calm_idx[256];
+    int n_calm = !tonal_only ? build_calm_ramp(s->atlas.glyphs, s->atlas.count, calm_idx, 256) : 0;
+    float black_gate = pure_binary
+        ? fmaxf(0.022f, cfg->black_floor * 0.30f)
+        : fmaxf(0.012f, cfg->black_floor * 0.32f);
+
+    StillFeatCtx sctx = { .wf = &wf, .atlas = &s->atlas, .cfg = cfg, .feats = s->feats, .cols = cols, .black_gate = black_gate };
+    ma_pool_run_steal(s->pool, rows, 4, still_feat_worker, &sctx);
+
+    if (fast_match) {
+        FastMatchCtx fctx = {
+            .feats = s->feats, .atlas = &s->atlas, .cfg = cfg, .wf = &wf,
+            .rmode = rmode, .calm_idx = calm_idx, .n_calm = n_calm,
+            .black_gate = black_gate, .cols = cols, .cells = s->cells,
+        };
+        ma_pool_run_steal(s->pool, rows, 4, fast_match_row_worker, &fctx);
+    } else {
+        float *err_curr = s->err_curr;
+        float *err_next = s->err_next;
+        memset(err_curr, 0, (size_t)cols * sizeof(float));
+        bool color_on = (cfg->color_mode != MA_COLOR_NONE && wf.cell_rgb != NULL);
+        float sat = color_on ? resolve_color_sat(cfg) : 0.0f;
+        for (int gy = 0; gy < rows; gy++) {
+            memset(err_next, 0, (size_t)cols * sizeof(float));
+            bool rev = (gy & 1) != 0;
+            int start = rev ? (cols - 1) : 0;
+            int end = rev ? -1 : cols;
+            int dir = rev ? -1 : 1;
+            for (int gx = start; gx != end; gx += dir) {
+                const CellFeat *f = &s->feats[(size_t)gy * (size_t)cols + (size_t)gx];
+                MaGridCell *out_cell = &s->cells[(size_t)gy * (size_t)cols + (size_t)gx];
+                float t_cell = clampf(f->t_raw + err_curr[gx], 0.0f, 1.0f);
+                float achieved = 0.0f, edge_gate = 0.0f, smooth_dither = 0.0f;
+                bool structured = false;
+                match_one_cell(f, &s->atlas, cfg, rmode, wf.light_theme,
+                               gx, gy, t_cell, black_gate, calm_idx, n_calm,
+                               out_cell, &achieved, &edge_gate, &structured, &smooth_dither);
+                if (color_on) {
+                    uint8_t c_rgb[3];
+                    stylize_cell_color(wf.cell_rgb + ((size_t)gy * (size_t)cols + (size_t)gx) * 3,
+                                       cfg, wf.light_theme, out_cell->intensity, sat, c_rgb);
+                    out_cell->r = c_rgb[0];
+                    out_cell->g = c_rgb[1];
+                    out_cell->b = c_rgb[2];
+                }
+                if (f->t_raw >= black_gate && out_cell->intensity > 0) {
+                    float eff_dither = (pure_binary && !structured)
+                        ? smooth_dither
+                        : (!structured ? clampf(cfg->dither * 1.35f, 0.0f, 0.75f) : clampf(cfg->dither, 0.0f, 1.0f));
+                    float edge_att = (!structured) ? 1.0f : (1.0f - 0.68f * edge_gate);
+                    float q_err = clampf(t_cell - achieved, -0.32f, 0.32f) * eff_dither * edge_att;
+                    if (fabsf(q_err) > 1e-4f) {
+                        const int n_dx[4] = { dir, -dir, 0, dir };
+                        const int n_dy[4] = { 0, 1, 1, 1 };
+                        const float n_w[4] = { 7.0f / 16.0f, 3.0f / 16.0f, 5.0f / 16.0f, 1.0f / 16.0f };
+                        float jump_den = (!structured) ? 0.24f : 0.14f;
+                        for (int k = 0; k < 4; k++) {
+                            int nx = gx + n_dx[k], ny = gy + n_dy[k];
+                            if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
+                            const CellFeat *nf = &s->feats[(size_t)ny * (size_t)cols + (size_t)nx];
+                            if (nf->t_raw < black_gate) continue;
+                            float dw = clampf(1.0f - fabsf(nf->t_raw - f->t_raw) / jump_den, 0.0f, 1.0f);
+                            if (dw <= 1e-4f) continue;
+                            if (ny == gy) err_curr[nx] += q_err * n_w[k] * dw;
+                            else err_next[nx] += q_err * n_w[k] * dw;
+                        }
+                    }
+                }
+            }
+            float *tmp = err_curr;
+            err_curr = err_next;
+            err_next = tmp;
+        }
     }
+    double t3 = ma_now_ms();
 
-    err = render_image_ex(&grid, &atlas, cfg, still_px_rgb, out);
+    MaGrid grid = {
+        .cols = cols, .rows = rows, .cell_w = s->atlas.cell_w, .cell_h = s->atlas.cell_h,
+        .pad_x = pad_x, .pad_y = pad_y, .out_w = out_w, .out_h = out_h,
+        .cells = s->cells,
+    };
+    memcpy(grid.bg, cfg->bg, 3);
+
+    render_image_mt(s->pool, &grid, &s->atlas, cfg, &s->rc,
+                    px_rgb, px_rgba, s->lin_buf, s->bloom_lo, s->bloom_tmp,
+                    s->out_buf, out_bgra);
     double t4 = ma_now_ms();
-    free(still_px_rgb);
 
+    *out_ptr = s->out_buf;
+    if (out_w_p) *out_w_p = out_w;
+    if (out_h_p) *out_h_p = out_h;
     if (stats) {
         stats->src_w = src->width;
         stats->src_h = src->height;
@@ -2274,17 +2936,53 @@ MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
         stats->out_h = out_h;
         stats->cols = cols;
         stats->rows = rows;
-        stats->cell_w = atlas.cell_w;
-        stats->cell_h = atlas.cell_h;
+        stats->cell_w = s->atlas.cell_w;
+        stats->cell_h = s->atlas.cell_h;
         stats->resolved_mode = rmode;
         stats->prep_ms = t2 - t1;
         stats->match_ms = t3 - t2;
         stats->render_ms = t4 - t3;
         stats->total_ms = t4 - t_start;
     }
+    return MA_OK;
+}
 
-    ma_grid_free(&grid);
-    ma_font_atlas_free(&atlas);
+MaError ma_session_render(MaSession *sess, const MaImage *src, const MaConfig *cfg,
+                          bool out_bgra, const uint8_t **out_ptr,
+                          int *out_w, int *out_h, MaStats *stats) {
+    return session_render_inner(sess, src, cfg, out_bgra, false, out_ptr, out_w, out_h, stats);
+}
+
+MaError ma_session_render_fast(MaSession *sess, const MaImage *src, const MaConfig *cfg,
+                               bool out_bgra, const uint8_t **out_ptr,
+                               int *out_w, int *out_h, MaStats *stats) {
+    return session_render_inner(sess, src, cfg, out_bgra, true, out_ptr, out_w, out_h, stats);
+}
+
+MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
+                         MaImage *out, MaStats *stats) {
+    if (!src || !src->rgba || src->width <= 0 || src->height <= 0 || !cfg || !out) {
+        return MA_ERR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    MaSession *sess = ma_session_create(cfg->threads);
+    if (!sess) return MA_ERR_MEM;
+    const uint8_t *ptr = NULL;
+    int ow = 0, oh = 0;
+    MaError err = ma_session_render(sess, src, cfg, false, &ptr, &ow, &oh, stats);
+    if (err == MA_OK) {
+        size_t nb = (size_t)ow * (size_t)oh * 4;
+        uint8_t *copy = malloc(nb);
+        if (!copy) {
+            err = MA_ERR_MEM;
+        } else {
+            memcpy(copy, ptr, nb);
+            out->width = ow;
+            out->height = oh;
+            out->rgba = copy;
+        }
+    }
+    ma_session_destroy(sess);
     return err;
 }
 

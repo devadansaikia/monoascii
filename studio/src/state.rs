@@ -293,6 +293,18 @@ impl StudioParams {
     }
 
     pub fn to_ma_config(&self, out_w: u32, out_h: u32, preview: bool) -> MaConfig {
+        if preview {
+            let scale = 0.5f32;
+            let pw = ((out_w as f32) * scale).round().max(160.0) as u32;
+            let ph = ((out_h as f32) * scale).round().max(90.0) as u32;
+            let pf = ((self.font_size as f32) * scale).round().max(4.0) as i32;
+            self.to_ma_config_scaled(pw, ph, pf)
+        } else {
+            self.to_ma_config_scaled(out_w, out_h, self.font_size)
+        }
+    }
+
+    pub fn to_ma_config_scaled(&self, out_w: u32, out_h: u32, font_size: i32) -> MaConfig {
         let mut cfg = MaConfig::default();
         if let Some(p) = self.active_builtin_preset()
             && let Some(name) = p.cli_preset_name()
@@ -302,17 +314,9 @@ impl StudioParams {
             // Match base wallpaper defaults for fields not surfaced in Studio.
             let _ = ffi::apply_preset(&mut cfg, "wallpaper");
         }
-        if preview {
-            let pw = (out_w / 2).max(160);
-            let ph = (out_h / 2).max(90);
-            cfg.width = pw as i32;
-            cfg.height = ph as i32;
-            cfg.font_size = (self.font_size / 2).max(6);
-        } else {
-            cfg.width = out_w as i32;
-            cfg.height = out_h as i32;
-            cfg.font_size = self.font_size;
-        }
+        cfg.width = out_w as i32;
+        cfg.height = out_h as i32;
+        cfg.font_size = font_size.max(4);
         cfg.line_height = self.line_height;
         cfg.color_mode = self.color_mode;
         cfg.color_sat = self.color_sat;
@@ -334,6 +338,22 @@ impl StudioParams {
         cfg.bg = self.bg;
         cfg
     }
+}
+
+/// Choose WYSIWYG video playback `(out_w, out_h, font_size)`.
+/// Targets `<= 1920x1080` play directly at full target resolution; larger targets
+/// (e.g. `1440p` / `4K`) scale `font_size` proportionally so grid density matches paused/exported output.
+pub fn playback_dims_and_font(target_w: u32, target_h: u32, font_size: i32) -> (u32, u32, i32, bool) {
+    if target_w <= 1920 && target_h <= 1080 {
+        return (target_w.max(64), target_h.max(64), font_size.max(4), false);
+    }
+    let scale = (1920.0f32 / target_w as f32)
+        .min(1080.0f32 / target_h as f32)
+        .min(1.0);
+    let pw = (((target_w as f32) * scale).round() as u32).max(160) & !1;
+    let ph = (((target_h as f32) * scale).round() as u32).max(90) & !1;
+    let pf = ((font_size as f32) * scale).round().max(4.0) as i32;
+    (pw, ph, pf, true)
 }
 
 pub fn color_mode_cli(m: MaColorMode) -> &'static str {
@@ -381,14 +401,14 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Format an exact reproducible `monoascii` CLI invocation matching the Studio state.
-pub fn format_cli_command(
+/// Build CLI arguments (without executable name) shared by `Copy CLI` and the video export runner.
+pub fn build_cli_args(
     input_path: Option<&Path>,
     output_path: Option<&Path>,
     src_dims: Option<(u32, u32)>,
     params: &StudioParams,
-) -> String {
-    let mut parts: Vec<String> = vec!["monoascii".to_string()];
+) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
 
     let in_str = input_path
         .map(|p| p.to_string_lossy().into_owned())
@@ -400,9 +420,9 @@ pub fn format_cli_command(
             .unwrap_or("wallpaper");
         PathBuf::from(format!("{stem}_ascii.png"))
     });
-    parts.push(shell_quote(&in_str));
+    parts.push(in_str);
     parts.push("-o".to_string());
-    parts.push(shell_quote(&out_buf.to_string_lossy()));
+    parts.push(out_buf.to_string_lossy().into_owned());
 
     if let Some((sw, sh)) = src_dims {
         let (ow, oh) = params.output.dimensions(sw, sh);
@@ -498,17 +518,78 @@ pub fn format_cli_command(
     }
     if params.fg != base.fg {
         parts.push("--fg".to_string());
-        parts.push(shell_quote(&format_hex(params.fg)));
+        parts.push(format_hex(params.fg));
     }
     if params.bg != base.bg {
         parts.push("--bg".to_string());
-        parts.push(shell_quote(&format_hex(params.bg)));
+        parts.push(format_hex(params.bg));
     }
     if let Some(ref fp) = params.font_path {
         parts.push("--font".to_string());
-        parts.push(shell_quote(fp));
+        parts.push(fp.clone());
     }
 
+    parts
+}
+
+/// Build exact CLI arguments for video export (shared by `Copy CLI` and `VideoExportHandle`).
+pub fn build_video_cli_args(
+    input_path: &Path,
+    output_path: &Path,
+    src_dims: Option<(u32, u32)>,
+    params: &StudioParams,
+    opts: crate::export::VideoExportOptions,
+) -> Vec<String> {
+    let mut args = build_cli_args(Some(input_path), Some(output_path), src_dims, params);
+    args.push("--format".to_string());
+    args.push(opts.format.ext().to_string());
+    if opts.quality.crf() != 31 {
+        args.push("--crf".to_string());
+        args.push(opts.quality.crf().to_string());
+    }
+    if opts.pix_fmt != crate::export::VideoPixFmt::Yuv420p {
+        args.push("--pix-fmt".to_string());
+        args.push(opts.pix_fmt.cli_name().to_string());
+    }
+    if opts.mute_audio && opts.format != crate::export::VideoFormat::Webm {
+        args.push("--no-audio".to_string());
+    }
+    args
+}
+
+/// Format an exact reproducible `monoascii` CLI invocation matching the Studio state.
+pub fn format_cli_command(
+    input_path: Option<&Path>,
+    output_path: Option<&Path>,
+    src_dims: Option<(u32, u32)>,
+    params: &StudioParams,
+) -> String {
+    let mut parts = vec!["monoascii".to_string()];
+    for a in build_cli_args(input_path, output_path, src_dims, params) {
+        parts.push(shell_quote(&a));
+    }
+    parts.join(" ")
+}
+
+/// Format an exact reproducible `monoascii` video CLI invocation matching Studio state & video export options.
+pub fn format_video_cli_command(
+    input_path: &Path,
+    output_path: Option<&Path>,
+    src_dims: Option<(u32, u32)>,
+    params: &StudioParams,
+    opts: crate::export::VideoExportOptions,
+) -> String {
+    let out_buf = output_path.map(Path::to_path_buf).unwrap_or_else(|| {
+        let stem = input_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wallpaper");
+        PathBuf::from(format!("{stem}_ascii.{}", opts.format.ext()))
+    });
+    let mut parts = vec!["monoascii".to_string()];
+    for a in build_video_cli_args(input_path, &out_buf, src_dims, params, opts) {
+        parts.push(shell_quote(&a));
+    }
     parts.join(" ")
 }
 
@@ -543,5 +624,38 @@ mod tests {
         assert!(cmd2.contains("--color vivid"), "expected vivid: {cmd2}");
         assert!(cmd2.contains("--bloom 0.30"), "expected bloom: {cmd2}");
         assert!(cmd2.contains("--charset editorial"), "expected charset: {cmd2}");
+
+        let mut opts = crate::export::VideoExportOptions::default();
+        opts.format = crate::export::VideoFormat::Mp4;
+        opts.quality = crate::export::VideoQuality::Crisp;
+        opts.pix_fmt = crate::export::VideoPixFmt::Yuv444p;
+        opts.mute_audio = true;
+        let vcmd = format_video_cli_command(
+            Path::new("/tmp/my loop.mp4"),
+            None,
+            Some((1920, 1080)),
+            &params,
+            opts,
+        );
+        assert!(vcmd.contains("'/tmp/my loop.mp4'"), "expected quoted video path: {vcmd}");
+        assert!(vcmd.contains("--preset editorial"), "expected preset: {vcmd}");
+        assert!(vcmd.contains("--format mp4"), "expected format: {vcmd}");
+        assert!(vcmd.contains("--crf 24"), "expected crf: {vcmd}");
+        assert!(vcmd.contains("--pix-fmt yuv444p"), "expected yuv444p: {vcmd}");
+        assert!(vcmd.contains("--no-audio"), "expected no-audio: {vcmd}");
+        assert!(vcmd.contains("my loop_ascii.mp4"), "expected default out name: {vcmd}");
+    }
+
+    #[test]
+    fn wysiwyg_playback_and_preview_scaling() {
+        // 1080p plays directly at full resolution with exact font_size.
+        assert_eq!(playback_dims_and_font(1920, 1080, 8), (1920, 1080, 8, false));
+        // 1440p scales proportionally by 0.75 -> 1920x1080 with 6px font (matches 8px @ 1440p density).
+        assert_eq!(playback_dims_and_font(2560, 1440, 8), (1920, 1080, 6, true));
+        // Preview slider drag scales 8px -> 4px instead of clamping to 6px.
+        let mut p = StudioParams::default();
+        p.font_size = 8;
+        let cfg = p.to_ma_config(1920, 1080, true);
+        assert_eq!((cfg.width, cfg.height, cfg.font_size), (960, 540, 4));
     }
 }
