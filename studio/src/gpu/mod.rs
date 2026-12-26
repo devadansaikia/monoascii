@@ -1906,6 +1906,10 @@ mod tests {
 
     #[test]
     fn gpu_stage3a2_fidelity_and_benchmarks() {
+        if backend_pref_from_env() == BackendPref::Cpu {
+            eprintln!("[gpu-test] skipped (MONOASCII_BACKEND=cpu)");
+            return;
+        }
         let gpu = match init_gpu_device(BackendPref::Gpu) {
             Ok(g) => g,
             Err(e) => {

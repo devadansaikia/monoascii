@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfreetype6-dev libfontconfig1-dev \
+            libpng-dev libjpeg-dev libwebp-dev zlib1g-dev \
+            libxkbcommon-dev libwayland-dev libxcb1-dev libx11-dev \
+            libvulkan-dev libasound2-dev
+
+      - name: Build and test C99 engine (including ASan/UBSan)
+        run: |
+          make
+          make test
+          make asan
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio
+
+      - name: Test and build monoascii-studio (CPU fallback in headless CI)
+        working-directory: studio
+        env:
+          MONOASCII_BACKEND: cpu
+        run: |
+          cargo test --release
+          cargo build --release
+
+  macos:
+    name: macOS (macos-latest ARM64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Homebrew dependencies
+        run: brew install freetype fontconfig libpng jpeg-turbo webp pkg-config
+
+      - name: Build and test C99 engine
+        run: |
+          make
+          make test
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio
+
+      - name: Test and build monoascii-studio
+        working-directory: studio
+        env:
+          MONOASCII_BACKEND: cpu
+        run: |
+          cargo test --release
+          cargo build --release
+
+  windows:
+    name: Windows (windows-latest MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pkgconf and native C dependencies via vcpkg
+        shell: pwsh
+        run: |
+          choco install -y pkgconfiglite
+          vcpkg install --triplet x64-windows-static-md freetype fontconfig libpng libjpeg-turbo libwebp zlib
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          "PKG_CONFIG_PATH=$vcpkgRoot\installed\x64-windows-static-md\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio
+
+      - name: Test and build monoascii-studio
+        working-directory: studio
+        env:
+          MONOASCII_BACKEND: cpu
+        run: |
+          cargo test --release
+          cargo build --release

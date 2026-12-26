@@ -8,8 +8,16 @@ import time
 import numpy as np
 from PIL import Image, ImageOps
 
-BIN = "/home/adan/Projects/monoascii/build/monoascii"
-WALL_ROOT = "/home/adan/Pictures/Wallpapers"
+from pathlib import Path
+
+BIN = os.environ.get(
+    "MONOASCII_BIN",
+    str(Path(__file__).resolve().parent.parent / "build" / "monoascii"),
+)
+WALL_ROOT = os.environ.get(
+    "MONOASCII_WALL_ROOT",
+    str(Path.home() / "Pictures" / "Wallpapers"),
+)
 
 REPRESENTATIVE = [
     ("Nature/iceland", "Nature & Landscapes/iceland-vestrahorn-black-sand-reflection.jpg", []),

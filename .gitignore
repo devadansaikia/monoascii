@@ -13,3 +13,11 @@ build/
 __pycache__/
 libmonoascii.a
 studio/target/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.log
