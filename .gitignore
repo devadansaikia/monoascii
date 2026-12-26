@@ -8,5 +8,8 @@ build/
 *.svg
 *.ppm
 !tests/fixtures/*
+!studio/assets/icons/*.svg
 .pytest_cache/
 __pycache__/
+libmonoascii.a
+studio/target/

@@ -286,6 +286,8 @@ MaError ma_export_svg(const char *path, const MaGrid *grid, const MaFontAtlas *a
 
 /* High-level pipeline */
 bool ma_is_video_path(const char *path);
+MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
+                         MaImage *out, MaStats *stats);
 MaError ma_process_file(const char *in_path, const char *out_path,
                         const MaConfig *cfg, MaStats *stats);
 MaError ma_process_video(const char *in_path, const char *out_path,

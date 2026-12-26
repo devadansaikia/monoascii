@@ -108,7 +108,7 @@ static void resample_fit(const MaImage *src, const MaConfig *cfg,
             float b = g_srgb_lut[p[2]];
             float a = (float)p[3] * (1.0f / 255.0f);
             float lum = clampf(0.2126f * r + 0.7152f * g + 0.0722f * b, 0.0f, 1.0f);
-            out_y[i] = g_lstar_lut[(int)(lum * 4095.0f + 0.5f)];
+            out_y[i] = g_lstar_lut[(int)(lum * 2047.0f + 0.5f)];
             out_a[i] = a;
         }
         return;

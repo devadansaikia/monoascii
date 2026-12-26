@@ -1,0 +1,547 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::ffi::{self, MaCharsetPreset, MaColorMode, MaConfig, MaRenderMode};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PresetId {
+    EditorialColor,
+    EditorialMono,
+    FineColor,
+    FineMono,
+    Coarse16,
+    VividPoster,
+}
+
+impl PresetId {
+    pub const ALL: [PresetId; 6] = [
+        PresetId::EditorialColor,
+        PresetId::EditorialMono,
+        PresetId::FineColor,
+        PresetId::FineMono,
+        PresetId::Coarse16,
+        PresetId::VividPoster,
+    ];
+
+    pub fn store_id(self) -> &'static str {
+        match self {
+            PresetId::EditorialColor => "builtin:editorial_color",
+            PresetId::EditorialMono => "builtin:editorial_mono",
+            PresetId::FineColor => "builtin:fine_color",
+            PresetId::FineMono => "builtin:fine_mono",
+            PresetId::Coarse16 => "builtin:coarse_16",
+            PresetId::VividPoster => "builtin:vivid_poster",
+        }
+    }
+
+    pub fn from_store_id(id: &str) -> Option<Self> {
+        match id {
+            "builtin:editorial_color" => Some(Self::EditorialColor),
+            "builtin:editorial_mono" => Some(Self::EditorialMono),
+            "builtin:fine_color" => Some(Self::FineColor),
+            "builtin:fine_mono" => Some(Self::FineMono),
+            "builtin:coarse_16" => Some(Self::Coarse16),
+            "builtin:vivid_poster" => Some(Self::VividPoster),
+            _ => None,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PresetId::EditorialColor => "Editorial Color",
+            PresetId::EditorialMono => "Editorial Mono",
+            PresetId::FineColor => "Fine Color",
+            PresetId::FineMono => "Fine Mono",
+            PresetId::Coarse16 => "Coarse 16px",
+            PresetId::VividPoster => "Vivid Poster",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            PresetId::EditorialColor => "14px · mask · glow",
+            PresetId::EditorialMono => "14px · mono · clean",
+            PresetId::FineColor => "10px · mask · detail",
+            PresetId::FineMono => "10px · crisp B&W",
+            PresetId::Coarse16 => "16px · bold skyline",
+            PresetId::VividPoster => "14px · vivid · neon",
+        }
+    }
+
+    /// Underlying C preset name when this preset maps directly to a CLI preset.
+    pub fn cli_preset_name(self) -> Option<&'static str> {
+        match self {
+            PresetId::EditorialColor => Some("editorial"),
+            PresetId::FineMono => Some("fine"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OutputTarget {
+    P1080,
+    P1440,
+    Source,
+}
+
+impl OutputTarget {
+    pub fn dimensions(self, src_w: u32, src_h: u32) -> (u32, u32) {
+        match self {
+            OutputTarget::P1080 => (1920, 1080),
+            OutputTarget::P1440 => (2560, 1440),
+            OutputTarget::Source => (src_w.max(64), src_h.max(64)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FontOption {
+    pub label: String,
+    /// `None` lets monoascii pick its default monospace font (Regular).
+    pub path: Option<String>,
+}
+
+/// Enumerate installed monospace fonts once at startup via `fc-list :mono`.
+pub fn enumerate_mono_fonts() -> Vec<FontOption> {
+    let mut fonts = vec![FontOption {
+        label: "Default (Mono Regular)".to_string(),
+        path: None,
+    }];
+    let Ok(output) = Command::new("fc-list")
+        .args([":spacing=100", "file", "family", "style"])
+        .output()
+    else {
+        return fonts;
+    };
+    if !output.status.success() {
+        return fonts;
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let mut parts = line.splitn(2, ':');
+        let Some(path) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let rest = parts.next().unwrap_or("").trim();
+        let lower = path.to_ascii_lowercase();
+        if !(lower.ends_with(".ttf") || lower.ends_with(".otf")) {
+            continue;
+        }
+        if lower.contains("emoji") || lower.contains("signwriting") || lower.contains("italic") || lower.contains("oblique") {
+            continue;
+        }
+        if !seen.insert(path.to_string()) {
+            continue;
+        }
+        let family = rest
+            .split(":style=")
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let style = rest
+            .split(":style=")
+            .nth(1)
+            .unwrap_or("")
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let label = if family.is_empty() {
+            Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path)
+                .to_string()
+        } else if style.is_empty() || style == "Regular" {
+            family.to_string()
+        } else {
+            format!("{family} {style}")
+        };
+        entries.push((label, path.to_string()));
+    }
+
+    // Put JetBrains Mono weights near the top for quick editorial tuning.
+    entries.sort_by(|a, b| {
+        let aj = a.0.to_ascii_lowercase().contains("jetbrains");
+        let bj = b.0.to_ascii_lowercase().contains("jetbrains");
+        bj.cmp(&aj).then_with(|| a.0.cmp(&b.0))
+    });
+    for (label, path) in entries {
+        fonts.push(FontOption {
+            label,
+            path: Some(path),
+        });
+    }
+    fonts
+}
+
+#[derive(Clone, Debug)]
+pub struct StudioParams {
+    pub active_preset_id: Option<String>,
+    pub output: OutputTarget,
+    pub font_size: i32,
+    pub line_height: f32,
+    pub color_mode: MaColorMode,
+    pub color_sat: f32,
+    pub bloom: f32,
+    pub contrast: f32,
+    pub brightness: f32,
+    pub gamma: f32,
+    pub auto_tone: bool,
+    pub edge_focus: f32,
+    pub black_floor: f32,
+    pub charset: MaCharsetPreset,
+    pub render_mode: MaRenderMode,
+    pub invert: bool,
+    pub fg: [u8; 3],
+    pub bg: [u8; 3],
+    pub font_index: usize,
+    pub font_path: Option<String>,
+}
+
+impl Default for StudioParams {
+    fn default() -> Self {
+        let mut p = Self {
+            active_preset_id: Some(PresetId::EditorialColor.store_id().to_string()),
+            output: OutputTarget::P1080,
+            font_size: 14,
+            line_height: 0.92,
+            color_mode: MaColorMode::Mask,
+            color_sat: 1.15,
+            bloom: 0.25,
+            contrast: 1.06,
+            brightness: 0.0,
+            gamma: 1.0,
+            auto_tone: true,
+            edge_focus: 0.72,
+            black_floor: 0.045,
+            charset: MaCharsetPreset::Editorial,
+            render_mode: MaRenderMode::Auto,
+            invert: false,
+            fg: [236, 236, 236],
+            bg: [11, 11, 11],
+            font_index: 0,
+            font_path: None,
+        };
+        p.apply_preset(PresetId::EditorialColor);
+        p
+    }
+}
+
+impl StudioParams {
+    pub fn apply_preset(&mut self, preset: PresetId) {
+        let mut cfg = MaConfig::default();
+        match preset {
+            PresetId::EditorialColor => {
+                let _ = ffi::apply_preset(&mut cfg, "editorial");
+            }
+            PresetId::EditorialMono => {
+                let _ = ffi::apply_preset(&mut cfg, "editorial");
+                cfg.color_mode = MaColorMode::None;
+                cfg.bloom = 0.0;
+            }
+            PresetId::FineColor => {
+                let _ = ffi::apply_preset(&mut cfg, "fine");
+                cfg.font_size = 10;
+                cfg.color_mode = MaColorMode::Mask;
+                cfg.bloom = 0.20;
+            }
+            PresetId::FineMono => {
+                let _ = ffi::apply_preset(&mut cfg, "fine");
+                cfg.font_size = 10;
+            }
+            PresetId::Coarse16 => {
+                let _ = ffi::apply_preset(&mut cfg, "editorial");
+                cfg.font_size = 16;
+            }
+            PresetId::VividPoster => {
+                let _ = ffi::apply_preset(&mut cfg, "editorial");
+                cfg.color_mode = MaColorMode::Vivid;
+                cfg.bloom = 0.20;
+            }
+        }
+        self.active_preset_id = Some(preset.store_id().to_string());
+        self.font_size = cfg.font_size;
+        self.line_height = cfg.line_height;
+        self.color_mode = cfg.color_mode;
+        self.color_sat = if cfg.color_sat < 0.0 { 1.15 } else { cfg.color_sat };
+        self.bloom = cfg.bloom;
+        self.contrast = cfg.contrast;
+        self.brightness = cfg.brightness;
+        self.gamma = cfg.gamma;
+        self.auto_tone = cfg.auto_tone;
+        self.edge_focus = cfg.edge_focus;
+        self.black_floor = cfg.black_floor;
+        self.charset = cfg.charset;
+        self.render_mode = cfg.mode;
+        self.invert = cfg.invert;
+        self.fg = cfg.fg;
+        self.bg = cfg.bg;
+    }
+
+    pub fn active_builtin_preset(&self) -> Option<PresetId> {
+        self.active_preset_id
+            .as_deref()
+            .and_then(PresetId::from_store_id)
+    }
+
+    pub fn to_ma_config(&self, out_w: u32, out_h: u32, preview: bool) -> MaConfig {
+        let mut cfg = MaConfig::default();
+        if let Some(p) = self.active_builtin_preset()
+            && let Some(name) = p.cli_preset_name()
+        {
+            let _ = ffi::apply_preset(&mut cfg, name);
+        } else {
+            // Match base wallpaper defaults for fields not surfaced in Studio.
+            let _ = ffi::apply_preset(&mut cfg, "wallpaper");
+        }
+        if preview {
+            let pw = (out_w / 2).max(160);
+            let ph = (out_h / 2).max(90);
+            cfg.width = pw as i32;
+            cfg.height = ph as i32;
+            cfg.font_size = (self.font_size / 2).max(6);
+        } else {
+            cfg.width = out_w as i32;
+            cfg.height = out_h as i32;
+            cfg.font_size = self.font_size;
+        }
+        cfg.line_height = self.line_height;
+        cfg.color_mode = self.color_mode;
+        cfg.color_sat = self.color_sat;
+        cfg.bloom = if self.color_mode == MaColorMode::None {
+            0.0
+        } else {
+            self.bloom
+        };
+        cfg.contrast = self.contrast;
+        cfg.brightness = self.brightness;
+        cfg.gamma = self.gamma;
+        cfg.auto_tone = self.auto_tone;
+        cfg.edge_focus = self.edge_focus;
+        cfg.black_floor = self.black_floor;
+        cfg.charset = self.charset;
+        cfg.mode = self.render_mode;
+        cfg.invert = self.invert;
+        cfg.fg = self.fg;
+        cfg.bg = self.bg;
+        cfg
+    }
+}
+
+pub fn color_mode_cli(m: MaColorMode) -> &'static str {
+    match m {
+        MaColorMode::None => "none",
+        MaColorMode::Vivid => "vivid",
+        MaColorMode::Mask => "mask",
+    }
+}
+
+pub fn charset_cli(c: MaCharsetPreset) -> &'static str {
+    match c {
+        MaCharsetPreset::Standard => "standard",
+        MaCharsetPreset::Full => "full",
+        MaCharsetPreset::Minimal => "minimal",
+        MaCharsetPreset::Editorial => "editorial",
+        MaCharsetPreset::Blocks => "blocks",
+        MaCharsetPreset::Custom => "standard",
+    }
+}
+
+pub fn render_mode_cli(m: MaRenderMode) -> &'static str {
+    match m {
+        MaRenderMode::Auto => "auto",
+        MaRenderMode::Hybrid => "hybrid",
+        MaRenderMode::Pure => "pure",
+        MaRenderMode::Tonal => "tonal",
+        MaRenderMode::Edge => "edge",
+        MaRenderMode::Ink => "ink",
+    }
+}
+
+pub fn format_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@+".contains(&b))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Format an exact reproducible `monoascii` CLI invocation matching the Studio state.
+pub fn format_cli_command(
+    input_path: Option<&Path>,
+    output_path: Option<&Path>,
+    src_dims: Option<(u32, u32)>,
+    params: &StudioParams,
+) -> String {
+    let mut parts: Vec<String> = vec!["monoascii".to_string()];
+
+    let in_str = input_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "input.png".to_string());
+    let out_buf: PathBuf = output_path.map(Path::to_path_buf).unwrap_or_else(|| {
+        let stem = input_path
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("wallpaper");
+        PathBuf::from(format!("{stem}_ascii.png"))
+    });
+    parts.push(shell_quote(&in_str));
+    parts.push("-o".to_string());
+    parts.push(shell_quote(&out_buf.to_string_lossy()));
+
+    if let Some((sw, sh)) = src_dims {
+        let (ow, oh) = params.output.dimensions(sw, sh);
+        parts.push("-s".to_string());
+        parts.push(format!("{ow}x{oh}"));
+    } else {
+        match params.output {
+            OutputTarget::P1080 => {
+                parts.push("-s".to_string());
+                parts.push("1920x1080".to_string());
+            }
+            OutputTarget::P1440 => {
+                parts.push("-s".to_string());
+                parts.push("2560x1440".to_string());
+            }
+            OutputTarget::Source => {}
+        }
+    }
+
+    // Emit canonical preset ONLY when an unmodified built-in CLI preset is active.
+    let mut base = MaConfig::default();
+    if let Some(pid) = params.active_builtin_preset()
+        && let Some(cname) = pid.cli_preset_name()
+    {
+        let mut probe = StudioParams::default();
+        probe.apply_preset(pid);
+        let unmodified = crate::presets::SavedParams::from_studio(&probe).matches_studio_params(params);
+        if unmodified {
+            parts.push("--preset".to_string());
+            parts.push(cname.to_string());
+            let _ = ffi::apply_preset(&mut base, cname);
+        }
+    }
+
+    if params.font_size != base.font_size {
+        parts.push("--font-size".to_string());
+        parts.push(params.font_size.to_string());
+    }
+    if (params.line_height - base.line_height).abs() > 0.005 {
+        parts.push("--line-height".to_string());
+        parts.push(format!("{:.2}", params.line_height));
+    }
+    if params.charset != base.charset {
+        parts.push("--charset".to_string());
+        parts.push(charset_cli(params.charset).to_string());
+    }
+    if params.render_mode != base.mode {
+        parts.push("--mode".to_string());
+        parts.push(render_mode_cli(params.render_mode).to_string());
+    }
+    if params.color_mode != base.color_mode {
+        parts.push("--color".to_string());
+        parts.push(color_mode_cli(params.color_mode).to_string());
+    }
+    if params.color_mode != MaColorMode::None && (params.color_sat - 1.15).abs() > 0.01 {
+        parts.push("--color-sat".to_string());
+        parts.push(format!("{:.2}", params.color_sat));
+    }
+    let effective_bloom = if params.color_mode == MaColorMode::None {
+        0.0
+    } else {
+        params.bloom
+    };
+    if (effective_bloom - base.bloom).abs() > 0.005 {
+        parts.push("--bloom".to_string());
+        parts.push(format!("{:.2}", effective_bloom));
+    }
+    if (params.contrast - base.contrast).abs() > 0.005 {
+        parts.push("--contrast".to_string());
+        parts.push(format!("{:.2}", params.contrast));
+    }
+    if (params.brightness - base.brightness).abs() > 0.005 {
+        parts.push("--brightness".to_string());
+        parts.push(format!("{:.2}", params.brightness));
+    }
+    if (params.gamma - base.gamma).abs() > 0.005 {
+        parts.push("--gamma".to_string());
+        parts.push(format!("{:.2}", params.gamma));
+    }
+    if !params.auto_tone && base.auto_tone {
+        parts.push("--no-auto".to_string());
+    }
+    if (params.edge_focus - base.edge_focus).abs() > 0.005 {
+        parts.push("--edge-focus".to_string());
+        parts.push(format!("{:.2}", params.edge_focus));
+    }
+    if (params.black_floor - base.black_floor).abs() > 0.005 {
+        parts.push("--black-floor".to_string());
+        parts.push(format!("{:.3}", params.black_floor));
+    }
+    if params.invert != base.invert {
+        parts.push("--invert".to_string());
+    }
+    if params.fg != base.fg {
+        parts.push("--fg".to_string());
+        parts.push(shell_quote(&format_hex(params.fg)));
+    }
+    if params.bg != base.bg {
+        parts.push("--bg".to_string());
+        parts.push(shell_quote(&format_hex(params.bg)));
+    }
+    if let Some(ref fp) = params.font_path {
+        parts.push("--font".to_string());
+        parts.push(shell_quote(fp));
+    }
+
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_formatter_preset_and_customized() {
+        let params = StudioParams::default(); // EditorialColor preset
+        let cmd = format_cli_command(
+            Some(Path::new("/tmp/my wall.png")),
+            None,
+            Some((3840, 2160)),
+            &params,
+        );
+        assert!(cmd.contains("'/tmp/my wall.png'"), "expected quoted input: {cmd}");
+        assert!(cmd.contains("-s 1920x1080"), "expected size: {cmd}");
+        assert!(cmd.contains("--preset editorial"), "expected preset: {cmd}");
+        assert!(!cmd.contains("--color "), "preset should cover color: {cmd}");
+
+        let mut custom = params.clone();
+        custom.active_preset_id = Some("custom:neon-1".to_string());
+        custom.font_size = 16;
+        custom.color_mode = MaColorMode::Vivid;
+        custom.bloom = 0.30;
+        custom.output = OutputTarget::P1440;
+        let cmd2 = format_cli_command(Some(Path::new("a.webp")), Some(Path::new("out.png")), None, &custom);
+        assert!(!cmd2.contains("--preset"), "custom should omit preset: {cmd2}");
+        assert!(cmd2.contains("-s 2560x1440"), "expected 1440p: {cmd2}");
+        assert!(cmd2.contains("--font-size 16"), "expected font-size: {cmd2}");
+        assert!(cmd2.contains("--color vivid"), "expected vivid: {cmd2}");
+        assert!(cmd2.contains("--bloom 0.30"), "expected bloom: {cmd2}");
+        assert!(cmd2.contains("--charset editorial"), "expected charset: {cmd2}");
+    }
+}

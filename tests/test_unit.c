@@ -642,6 +642,70 @@ static void test_editorial_preset_and_overrides(void) {
     assert(cfg_fine.bloom == 0.0f);
 }
 
+static void test_render_memory_api(void) {
+    assert(ma_render_memory(NULL, NULL, NULL, NULL) == MA_ERR_ARG);
+
+    const int W = 160, H = 96;
+    uint8_t *rgba = malloc((size_t)W * (size_t)H * 4);
+    assert(rgba != NULL);
+    for (int i = 0; i < W * H; i++) {
+        rgba[i * 4 + 0] = 230;
+        rgba[i * 4 + 1] = 30;
+        rgba[i * 4 + 2] = 30;
+        rgba[i * 4 + 3] = 255;
+    }
+    MaImage src = { .width = W, .height = H, .rgba = rgba };
+    MaConfig cfg;
+    ma_config_default(&cfg);
+    assert(ma_apply_preset(&cfg, "editorial"));
+    cfg.width = W;
+    cfg.height = H;
+    cfg.font_size = 10;
+    cfg.auto_tone = false;
+
+    MaImage out = {0};
+    MaStats stats = {0};
+    assert(ma_render_memory(&src, &cfg, &out, &stats) == MA_OK);
+    assert(out.width == W && out.height == H && out.rgba != NULL);
+    assert(stats.cols > 0 && stats.rows > 0 && stats.out_w == W && stats.out_h == H);
+
+    double sum_r = 0.0, sum_b = 0.0;
+    for (int i = 0; i < W * H; i++) {
+        sum_r += out.rgba[i * 4 + 0];
+        sum_b += out.rgba[i * 4 + 2];
+    }
+    assert(sum_r / (W * H) > sum_b / (W * H) + 30.0);
+
+    ma_image_free(&out);
+    free(rgba);
+
+    /* Exact 1:1 white-pixel regression test (hits resample_fit 1:1 fast path; catches g_lstar_lut OOB). */
+    cfg.font_size = 16;
+    cfg.line_height = 0.92f;
+    cfg.width = 160;
+    cfg.height = 100;
+    uint8_t *white = malloc((size_t)160 * 100 * 4);
+    assert(white != NULL);
+    memset(white, 255, (size_t)160 * 100 * 4);
+    MaImage wsrc = { .width = 160, .height = 100, .rgba = white };
+    assert(ma_render_memory(&wsrc, &cfg, &out, &stats) == MA_OK);
+    int gw = stats.cols * stats.cell_w;
+    int gh = stats.rows * stats.cell_h;
+    ma_image_free(&out);
+    free(white);
+
+    white = malloc((size_t)gw * (size_t)gh * 4);
+    assert(white != NULL);
+    memset(white, 255, (size_t)gw * (size_t)gh * 4);
+    MaImage exact_src = { .width = gw, .height = gh, .rgba = white };
+    cfg.width = gw;
+    cfg.height = gh;
+    assert(ma_render_memory(&exact_src, &cfg, &out, &stats) == MA_OK);
+    assert(out.width == gw && out.height == gh && out.rgba != NULL);
+    ma_image_free(&out);
+    free(white);
+}
+
 int main(void) {
     printf("Running monoascii unit tests...\n");
     RUN_TEST(test_config_and_themes);
@@ -655,6 +719,7 @@ int main(void) {
     RUN_TEST(test_video_pipeline_and_temporal_lock);
     RUN_TEST(test_color_modes_and_rgb_sampling);
     RUN_TEST(test_editorial_preset_and_overrides);
+    RUN_TEST(test_render_memory_api);
     printf("All %d unit tests passed.\n", g_pass);
     return 0;
 }

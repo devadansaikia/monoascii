@@ -14,12 +14,18 @@ OBJS     := $(patsubst src/%.c,build/%.o,$(SRCS))
 MAIN_OBJ := build/main.o
 BIN      := build/monoascii
 TEST_BIN := build/test_unit
+LIB      := libmonoascii.a
 
 PREFIX   ?= $(HOME)/.local
 
-.PHONY: all clean test asan install uninstall
+.PHONY: all lib clean test asan install uninstall
 
 all: $(BIN)
+
+lib: $(LIB)
+
+$(LIB): $(OBJS)
+	ar rcs $@ $(OBJS)
 
 build/%.o: src/%.c include/monoascii.h include/ma_internal.h
 	@mkdir -p build
@@ -49,4 +55,4 @@ uninstall:
 	rm -f $(PREFIX)/bin/monoascii
 
 clean:
-	rm -rf build
+	rm -rf build $(LIB)

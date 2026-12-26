@@ -2165,6 +2165,129 @@ static void resolve_focus(const MaConfig *cfg, float *fx, float *fy) {
     if (cfg->focus_y >= 0.0f && cfg->focus_y <= 1.0f) *fy = cfg->focus_y;
 }
 
+MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
+                         MaImage *out, MaStats *stats) {
+    if (!src || !src->rgba || src->width <= 0 || src->height <= 0 || !cfg || !out) {
+        return MA_ERR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (stats) memset(stats, 0, sizeof(*stats));
+
+    double t_start = ma_now_ms();
+    MaError err = MA_OK;
+
+    int out_w = cfg->width;
+    int out_h = cfg->height;
+    if (out_w <= 0 || out_h <= 0) {
+        int dw = 1920, dh = 1080;
+        ma_detect_screen_size(&dw, &dh);
+        if (out_w <= 0) out_w = dw;
+        if (out_h <= 0) out_h = dh;
+    }
+
+    int charset_cnt = 0;
+    uint32_t *cps = ma_build_charset(cfg->charset, cfg->custom_chars, &charset_cnt);
+    if (!cps) return MA_ERR_MEM;
+
+    int px_size = (cfg->font_size > 0) ? cfg->font_size : 14;
+    MaFontAtlas atlas = {0};
+    if (cfg->cols > 0) {
+        MaFontAtlas probe = {0};
+        err = ma_font_build_atlas(cfg, 20, cps, charset_cnt, &probe);
+        if (err != MA_OK) { free(cps); return err; }
+        double cw_ratio = (double)probe.cell_w / 20.0;
+        ma_font_atlas_free(&probe);
+        double target_cw = (double)out_w / (double)cfg->cols;
+        px_size = (int)round(target_cw / cw_ratio);
+        if (px_size < 5) px_size = 5;
+        if (px_size > 96) px_size = 96;
+    }
+
+    err = ma_font_build_atlas(cfg, px_size, cps, charset_cnt, &atlas);
+    free(cps);
+    if (err != MA_OK) return err;
+
+    int cols = out_w / atlas.cell_w;
+    int rows = out_h / atlas.cell_h;
+    if (cols < 4 || rows < 4) {
+        ma_font_atlas_free(&atlas);
+        return MA_ERR_ARG;
+    }
+    int grid_w = cols * atlas.cell_w;
+    int grid_h = rows * atlas.cell_h;
+    int pad_x = (out_w - grid_w) / 2;
+    int pad_y = (out_h - grid_h) / 2;
+
+    float fx = 0.5f, fy = 0.5f;
+    resolve_focus(cfg, &fx, &fy);
+
+    double t1 = ma_now_ms();
+    MaWorkerPool *pool = ma_pool_create(cfg->threads);
+    MaWorkField wf = {0};
+    err = ma_preprocess_work(src, cfg, grid_w, grid_h, fx, fy, pool, NULL, &wf);
+    uint8_t *still_rgb = NULL;
+    uint8_t *still_px_rgb = NULL;
+    if (err == MA_OK && cfg->color_mode != MA_COLOR_NONE) {
+        still_rgb = malloc((size_t)cols * (size_t)rows * 3);
+        if (still_rgb) {
+            ma_sample_still_cell_rgb(src, cfg, grid_w, grid_h, fx, fy,
+                                     cols, rows, atlas.cell_w, atlas.cell_h, still_rgb);
+            wf.cell_rgb = still_rgb;
+        }
+        if (cfg->color_mode == MA_COLOR_MASK) {
+            still_px_rgb = malloc((size_t)grid_w * (size_t)grid_h * 3);
+            if (still_px_rgb) {
+                ma_sample_still_px_rgb(src, cfg, grid_w, grid_h, fx, fy, still_px_rgb);
+            }
+        }
+    }
+    double t2 = ma_now_ms();
+    if (err != MA_OK) {
+        free(still_rgb);
+        free(still_px_rgb);
+        ma_pool_destroy(pool);
+        ma_font_atlas_free(&atlas);
+        return err;
+    }
+
+    MaGrid grid = {0};
+    err = ma_match_grid_fast(&wf, &atlas, cfg, cols, rows, pad_x, pad_y, out_w, out_h, pool, NULL, &grid);
+    double t3 = ma_now_ms();
+    MaRenderMode rmode = wf.resolved_mode;
+    free(still_rgb);
+    ma_work_field_free(&wf);
+    ma_pool_destroy(pool);
+    if (err != MA_OK) {
+        free(still_px_rgb);
+        ma_font_atlas_free(&atlas);
+        return err;
+    }
+
+    err = render_image_ex(&grid, &atlas, cfg, still_px_rgb, out);
+    double t4 = ma_now_ms();
+    free(still_px_rgb);
+
+    if (stats) {
+        stats->src_w = src->width;
+        stats->src_h = src->height;
+        stats->out_w = out_w;
+        stats->out_h = out_h;
+        stats->cols = cols;
+        stats->rows = rows;
+        stats->cell_w = atlas.cell_w;
+        stats->cell_h = atlas.cell_h;
+        stats->resolved_mode = rmode;
+        stats->prep_ms = t2 - t1;
+        stats->match_ms = t3 - t2;
+        stats->render_ms = t4 - t3;
+        stats->total_ms = t4 - t_start;
+    }
+
+    ma_grid_free(&grid);
+    ma_font_atlas_free(&atlas);
+    return err;
+}
+
 MaError ma_process_file(const char *in_path, const char *out_path,
                         const MaConfig *cfg, MaStats *stats) {
     if (!in_path || !out_path || !cfg) return MA_ERR_ARG;
