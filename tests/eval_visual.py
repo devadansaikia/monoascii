@@ -204,7 +204,62 @@ def main():
         assert rbad.returncode == 2, f"expected exit 2 for invalid pix-fmt, got {rbad.returncode}"
         print(f"Video/pix_fmt_444      640x360    pix_fmt={pf}  invalid_rejected=OK")
 
-        # 6. Verify SVG, TXT, ANSI, JPEG, WebP output formats
+        # 6. Experimental --color checks (none mono regression + vivid/mask/bloom still & video stability)
+        print("-" * 76)
+        print("Color mode checks (still + video + bloom + CLI validation):")
+        r_cbad1 = subprocess.run([BIN, fuji, os.path.join(tmp, "x.png"), "--color", "true"], capture_output=True, text=True)
+        r_cbad2 = subprocess.run([BIN, fuji, os.path.join(tmp, "x.png"), "--color", "vivid", "--color-sat", "3.0"], capture_output=True, text=True)
+        assert r_cbad1.returncode == 2 and r_cbad2.returncode == 2, "invalid --color/--color-sat not rejected"
+
+        c_none_p = os.path.join(tmp, "col_none.png")
+        assert subprocess.run([BIN, "-s", "1280x720", "--color", "none", fuji, c_none_p], capture_output=True).returncode == 0
+        c_none_arr = np.asarray(Image.open(c_none_p).convert("RGB"), dtype=np.float32)
+        none_diff = int(max(np.abs(c_none_arr[..., 0] - c_none_arr[..., 1]).max(),
+                            np.abs(c_none_arr[..., 1] - c_none_arr[..., 2]).max()))
+        assert none_diff == 0, f"--color none leaked color diff={none_diff}"
+        print(f"Color/none_still       1280x720   MonoMaxDiff={none_diff}  OK")
+
+        color_wall = os.path.join(WALL_ROOT, "Anime & Manga/demon-warrior-girl-katana-color.webp")
+        if not os.path.exists(color_wall):
+            color_wall = sample
+        synth_col = os.path.join(tmp, "synth_color.mp4")
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x121212:s=640x360:r=30:d=0.6",
+            "-vf", "drawbox=x=80:y=80:w=180:h=200:color=0xb0b0b0:t=fill,"
+                   "drawbox=x=360:y=80:w=180:h=200:color=0x20d0ff:t=fill",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", synth_col
+        ], check=True)
+        for lbl, extra in [
+            ("vivid",      ["--color", "vivid"]),
+            ("mask",       ["--color", "mask"]),
+            ("mask_bloom", ["--color", "mask", "--bloom", "0.25"]),
+        ]:
+            cp = os.path.join(tmp, f"col_{lbl}.png")
+            assert subprocess.run([BIN, "-s", "1280x720", color_wall, cp] + extra, capture_output=True).returncode == 0
+            carr = np.asarray(Image.open(cp).convert("RGB"), dtype=np.float32)
+            cdiff = int(max(np.abs(carr[..., 0] - carr[..., 1]).max(),
+                            np.abs(carr[..., 1] - carr[..., 2]).max()))
+            assert cdiff > 40, f"Color/{lbl} still had too little chroma diff={cdiff}"
+            vp = os.path.join(tmp, f"col_{lbl}.mp4")
+            assert subprocess.run([BIN, synth_col, "-o", vp, "-s", "640x360", "--pix-fmt", "yuv444p"] + extra,
+                                  capture_output=True).returncode == 0
+            raw = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-i", vp,
+                "-vf", "crop=120:100:380:120,format=rgb24", "-fps_mode", "passthrough", "-f", "rawvideo", "-"
+            ])
+            stride = 120 * 100 * 3
+            nfr = len(raw) // stride
+            mdiffs = []
+            for k in range(nfr - 1):
+                a = np.frombuffer(raw[k*stride:(k+1)*stride], dtype=np.uint8).astype(np.float32)
+                b = np.frombuffer(raw[(k+1)*stride:(k+2)*stride], dtype=np.uint8).astype(np.float32)
+                mdiffs.append(float(np.abs(a - b).mean()))
+            avg_d = float(np.mean(mdiffs))
+            print(f"Color/{lbl:<16} still_chroma={cdiff:3d}  vid_frames={nfr:2d}  static_rgb_diff={avg_d:.4f}/255  OK")
+            assert avg_d < 0.25, f"Color/{lbl} video flickered: {avg_d:.4f}/255"
+
+        # 7. Verify SVG, TXT, ANSI, JPEG, WebP output formats
         for ext in ["svg", "txt", "ansi", "jpg", "webp"]:
             p = os.path.join(tmp, f"fmt.{ext}")
             r = subprocess.run([BIN, "-s", "1280x720", sample, p], capture_output=True, text=True)

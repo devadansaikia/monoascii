@@ -24,6 +24,8 @@ void ma_pool_run_steal(MaWorkerPool *pool, int count, int chunk, MaWorkFn fn, vo
 typedef struct {
     uint8_t srgb[256][256][3]; /* [intensity][glyph_alpha][rgb] */
     uint8_t gray[256][256];    /* [intensity][glyph_alpha] */
+    float s2l[256];            /* sRGB byte -> linear [0..1] */
+    uint8_t l2s[4096];         /* linear [0..1] -> sRGB byte */
     uint8_t bg[3];
     uint8_t fg[3];
     bool is_gray;
@@ -62,6 +64,17 @@ typedef struct {
     int blur_scratch_threads;
     bool full_box;
     bool temporal_active;
+    bool color_active;
+    uint8_t *cell_rgb;        /* Optional per-cell sampled sRGB [cols*rows*3] */
+    float *cell_rgb_ema;      /* Optional per-cell smoothed styled RGB [cols*rows*3] */
+    bool cell_rgb_valid;
+    int yuv_stride_w;         /* Active committed_yuv dimensions for per-pixel mask blit */
+    int yuv_stride_h;
+    bool yuv_pc_range;
+    float *bloom_lo;          /* Lazy half-res bloom buffers (only when cfg->bloom > 0.005) */
+    float *bloom_tmp;
+    int bloom_w;
+    int bloom_h;
 
     /* 16 x cell_h dilated temporal block cache for frame prep+match skip */
     uint8_t *committed_yuv;
@@ -147,6 +160,13 @@ MaError ma_video_state_init(MaVideoState *vs, const MaConfig *cfg, const MaFontA
 void ma_video_state_free(MaVideoState *vs);
 
 /* Fast LUT / parallel preprocess & match entrypoints */
+void ma_sample_still_cell_rgb(const MaImage *src, const MaConfig *cfg,
+                              int grid_w, int grid_h, float focus_x, float focus_y,
+                              int cols, int rows, int cw, int ch,
+                              uint8_t *out_rgb);
+void ma_sample_still_px_rgb(const MaImage *src, const MaConfig *cfg,
+                            int grid_w, int grid_h, float focus_x, float focus_y,
+                            uint8_t *out_rgb);
 void ma_srgb_rgb24_to_lstar_mt(MaWorkerPool *pool, const uint8_t *rgb, int w, int h,
                                float *out_lum, float *out_alpha);
 void ma_yuv420_to_lstar_mt(MaWorkerPool *pool, const uint8_t *yuv, int stride_w, int stride_h,

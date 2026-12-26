@@ -66,6 +66,12 @@ typedef enum {
     MA_OUT_MOV = 11
 } MaOutputFormat;
 
+typedef enum {
+    MA_COLOR_NONE = 0,
+    MA_COLOR_VIVID = 1,
+    MA_COLOR_MASK = 2
+} MaColorMode;
+
 typedef struct {
     const char *name;
     const char *description;
@@ -93,6 +99,8 @@ typedef struct {
     uint8_t fg[3];
     uint8_t bg[3];
     bool invert;
+    MaColorMode color_mode;     /* Default MA_COLOR_NONE (zero overhead mono path) */
+    float color_sat;            /* <0 = mode default (vivid=1.15, mask=1.15) */
 
     float contrast;             /* Default 1.06 */
     float brightness;           /* Default 0.0 (-0.5..0.5) */
@@ -184,6 +192,7 @@ typedef struct {
     bool light_theme;
     bool full_box;
     bool owns_buffers;
+    uint8_t *cell_rgb;          /* Optional per-cell mean sRGB [cols*rows*3] when color != none */
 } MaWorkField;
 
 typedef struct {

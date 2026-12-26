@@ -54,6 +54,8 @@ void ma_config_default(MaConfig *cfg) {
     cfg->fg[0] = 236; cfg->fg[1] = 236; cfg->fg[2] = 236;
     cfg->bg[0] = 11;  cfg->bg[1] = 11;  cfg->bg[2] = 11;
     cfg->invert = false;
+    cfg->color_mode = MA_COLOR_NONE;
+    cfg->color_sat = -1.0f;
 
     cfg->contrast = 1.06f;
     cfg->brightness = 0.0f;

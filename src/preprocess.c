@@ -754,6 +754,92 @@ void ma_yuv420_to_lstar_mt(MaWorkerPool *pool, const uint8_t *yuv, int stride_w,
 
     ma_pool_run_steal(pool, grid_h, 32, yuv_to_lstar_row, ctx);
 
+    if (vs && vs->color_active) {
+        if (!vs->committed_yuv || vs->committed_yuv_bytes != yuv_total) {
+            free(vs->committed_yuv);
+            vs->committed_yuv = malloc(yuv_total);
+            vs->committed_yuv_bytes = vs->committed_yuv ? yuv_total : 0;
+            vs->blk_cache_ready = false;
+        }
+        if (vs->committed_yuv && !use_blk && !vs->blk_bypass && vs->has_prev_frame) {
+            memcpy(vs->committed_yuv, yuv, yuv_total);
+        }
+        vs->yuv_stride_w = stride_w;
+        vs->yuv_stride_h = stride_h;
+        vs->yuv_pc_range = pc_range;
+    }
+
+    if (vs && vs->color_active && vs->cell_rgb && vs->cols > 0 && vs->rows > 0) {
+        int cols = vs->cols, rows = vs->rows;
+        int cw = vs->cell_w, ch = vs->cell_h;
+        int uvs = stride_w >> 1;
+        const uint8_t *yp_base = yuv;
+        const uint8_t *up_base = yuv + y_bytes;
+        const uint8_t *vp_base = yuv + y_bytes + uv_bytes;
+        bool full_sample = (!use_blk || !vs->cell_rgb_valid);
+        int nbx = vs->blk_nbx;
+        for (int gy = 0; gy < rows; gy++) {
+            if (!full_sample && !vs->row_dirty[gy]) continue;
+            const uint8_t *bdirty = full_sample ? NULL : (vs->blk_prep_dirty + (size_t)gy * (size_t)nbx);
+            int py0 = gy * ch;
+            int y0 = (py0 > fit_active_y0) ? py0 : fit_active_y0;
+            int y1 = (py0 + ch < fit_active_y1) ? (py0 + ch) : fit_active_y1;
+            for (int gx = 0; gx < cols; gx++) {
+                int px0 = gx * cw;
+                if (bdirty) {
+                    int bx0 = px0 >> 4;
+                    int bx1 = (px0 + cw - 1) >> 4;
+                    bool clean = true;
+                    for (int bx = bx0; bx <= bx1; bx++) {
+                        if (bdirty[bx]) { clean = false; break; }
+                    }
+                    if (clean) continue;
+                }
+                int x0 = (px0 > fit_active_x0) ? px0 : fit_active_x0;
+                int x1 = (px0 + cw < fit_active_x1) ? (px0 + cw) : fit_active_x1;
+                uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int y = y0; y < y1; y++) {
+                    const uint8_t *yr = yp_base + (size_t)y * (size_t)stride_w;
+                    const uint8_t *ur = up_base + (size_t)(y >> 1) * (size_t)uvs;
+                    const uint8_t *vr = vp_base + (size_t)(y >> 1) * (size_t)uvs;
+                    for (int x = x0; x < x1; x++) {
+                        int yy = (int)yr[x];
+                        int uu = (int)ur[x >> 1] - 128;
+                        int vv = (int)vr[x >> 1] - 128;
+                        int r, g, b;
+                        if (pc_range) {
+                            int cy = yy << 8;
+                            r = (cy + 403 * vv + 128) >> 8;
+                            g = (cy - 48 * uu - 120 * vv + 128) >> 8;
+                            b = (cy + 475 * uu + 128) >> 8;
+                        } else {
+                            int cy = (yy - 16) * 298;
+                            r = (cy + 459 * vv + 128) >> 8;
+                            g = (cy - 55 * uu - 136 * vv + 128) >> 8;
+                            b = (cy + 541 * uu + 128) >> 8;
+                        }
+                        if (r < 0) r = 0; else if (r > 255) r = 255;
+                        if (g < 0) g = 0; else if (g > 255) g = 255;
+                        if (b < 0) b = 0; else if (b > 255) b = 255;
+                        sr += (uint32_t)r;
+                        sg += (uint32_t)g;
+                        sb += (uint32_t)b;
+                        cnt++;
+                    }
+                }
+                uint8_t *dst = vs->cell_rgb + ((size_t)gy * (size_t)cols + (size_t)gx) * 3;
+                if (cnt > 0) {
+                    dst[0] = (uint8_t)((sr + (cnt >> 1)) / cnt);
+                    dst[1] = (uint8_t)((sg + (cnt >> 1)) / cnt);
+                    dst[2] = (uint8_t)((sb + (cnt >> 1)) / cnt);
+                } else {
+                    dst[0] = dst[1] = dst[2] = 0;
+                }
+            }
+        }
+        vs->cell_rgb_valid = true;
+    }
+
     if (vs) {
         memset(vs->yuv_hist, 0, sizeof(vs->yuv_hist));
         uint32_t op = 0, dk = 0, br = 0;
@@ -796,6 +882,144 @@ static void rgb24_to_lstar_row(void *arg, int y0, int y1, int tid) {
             dalpha[x] = 1.0f;
         }
     }
+}
+
+void ma_sample_still_cell_rgb(const MaImage *src, const MaConfig *cfg,
+                              int grid_w, int grid_h, float focus_x, float focus_y,
+                              int cols, int rows, int cw, int ch,
+                              uint8_t *out_rgb) {
+    if (!src || !src->rgba || !cfg || !out_rgb || cols <= 0 || rows <= 0 || cw <= 0 || ch <= 0) return;
+
+    int sw = src->width, sh = src->height;
+    double sx0 = 0.0, sy0 = 0.0, s_span_w = sw, s_span_h = sh;
+    double dx0 = 0.0, dy0 = 0.0, d_span_w = grid_w, d_span_h = grid_h;
+
+    if (cfg->fit == MA_FIT_COVER) {
+        double scale = fmax((double)grid_w / sw, (double)grid_h / sh);
+        s_span_w = (double)grid_w / scale;
+        s_span_h = (double)grid_h / scale;
+        sx0 = ((double)sw - s_span_w) * focus_x;
+        sy0 = ((double)sh - s_span_h) * focus_y;
+        if (sx0 < 0.0) sx0 = 0.0;
+        if (sy0 < 0.0) sy0 = 0.0;
+        if (sx0 + s_span_w > sw) sx0 = (double)sw - s_span_w;
+        if (sy0 + s_span_h > sh) sy0 = (double)sh - s_span_h;
+    } else if (cfg->fit == MA_FIT_CONTAIN) {
+        double scale = fmin((double)grid_w / sw, (double)grid_h / sh);
+        d_span_w = sw * scale;
+        d_span_h = sh * scale;
+        dx0 = ((double)grid_w - d_span_w) * focus_x;
+        dy0 = ((double)grid_h - d_span_h) * focus_y;
+    }
+
+    for (int gy = 0; gy < rows; gy++) {
+        int py0 = gy * ch;
+        for (int gx = 0; gx < cols; gx++) {
+            int px0 = gx * cw;
+            double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
+            for (int cy = 0; cy < ch; cy++) {
+                double fy = (double)py0 + (double)cy + 0.5;
+                if (fy < dy0 || fy >= dy0 + d_span_h) continue;
+                int sy = (int)floor(sy0 + ((fy - dy0) / d_span_h) * s_span_h);
+                if (sy < 0) sy = 0;
+                if (sy >= sh) sy = sh - 1;
+                const uint8_t *srow = src->rgba + (size_t)sy * (size_t)sw * 4;
+                for (int cx = 0; cx < cw; cx++) {
+                    double fx = (double)px0 + (double)cx + 0.5;
+                    if (fx < dx0 || fx >= dx0 + d_span_w) continue;
+                    int sx = (int)floor(sx0 + ((fx - dx0) / d_span_w) * s_span_w);
+                    if (sx < 0) sx = 0;
+                    if (sx >= sw) sx = sw - 1;
+                    const uint8_t *p = srow + (size_t)sx * 4;
+                    double a = (double)p[3] * (1.0 / 255.0);
+                    sr += (double)p[0] * a;
+                    sg += (double)p[1] * a;
+                    sb += (double)p[2] * a;
+                    sa += a;
+                }
+            }
+            uint8_t *dst = out_rgb + ((size_t)gy * (size_t)cols + (size_t)gx) * 3;
+            if (sa > 1e-4) {
+                int r = (int)round(sr / sa);
+                int g = (int)round(sg / sa);
+                int b = (int)round(sb / sa);
+                dst[0] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+                dst[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
+                dst[2] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+            } else {
+                dst[0] = dst[1] = dst[2] = 0;
+            }
+        }
+    }
+}
+
+void ma_sample_still_px_rgb(const MaImage *src, const MaConfig *cfg,
+                            int grid_w, int grid_h, float focus_x, float focus_y,
+                            uint8_t *out_rgb) {
+    if (!src || !src->rgba || !cfg || !out_rgb || grid_w <= 0 || grid_h <= 0) return;
+
+    int sw = src->width, sh = src->height;
+    double sx0 = 0.0, sy0 = 0.0, s_span_w = sw, s_span_h = sh;
+    double dx0 = 0.0, dy0 = 0.0, d_span_w = grid_w, d_span_h = grid_h;
+
+    if (cfg->fit == MA_FIT_COVER) {
+        double scale = fmax((double)grid_w / sw, (double)grid_h / sh);
+        s_span_w = (double)grid_w / scale;
+        s_span_h = (double)grid_h / scale;
+        sx0 = ((double)sw - s_span_w) * focus_x;
+        sy0 = ((double)sh - s_span_h) * focus_y;
+        if (sx0 < 0.0) sx0 = 0.0;
+        if (sy0 < 0.0) sy0 = 0.0;
+        if (sx0 + s_span_w > sw) sx0 = (double)sw - s_span_w;
+        if (sy0 + s_span_h > sh) sy0 = (double)sh - s_span_h;
+    } else if (cfg->fit == MA_FIT_CONTAIN) {
+        double scale = fmin((double)grid_w / sw, (double)grid_h / sh);
+        d_span_w = sw * scale;
+        d_span_h = sh * scale;
+        dx0 = ((double)grid_w - d_span_w) * focus_x;
+        dy0 = ((double)grid_h - d_span_h) * focus_y;
+    }
+
+    int *sx_lut = malloc((size_t)grid_w * sizeof(int));
+    if (!sx_lut) return;
+    for (int x = 0; x < grid_w; x++) {
+        double fx = (double)x + 0.5;
+        if (fx < dx0 || fx >= dx0 + d_span_w) {
+            sx_lut[x] = -1;
+        } else {
+            int sx = (int)floor(sx0 + ((fx - dx0) / d_span_w) * s_span_w);
+            if (sx < 0) sx = 0;
+            if (sx >= sw) sx = sw - 1;
+            sx_lut[x] = sx;
+        }
+    }
+
+    for (int y = 0; y < grid_h; y++) {
+        uint8_t *dst = out_rgb + (size_t)y * (size_t)grid_w * 3;
+        double fy = (double)y + 0.5;
+        if (fy < dy0 || fy >= dy0 + d_span_h) {
+            memset(dst, 0, (size_t)grid_w * 3);
+            continue;
+        }
+        int sy = (int)floor(sy0 + ((fy - dy0) / d_span_h) * s_span_h);
+        if (sy < 0) sy = 0;
+        if (sy >= sh) sy = sh - 1;
+        const uint8_t *srow = src->rgba + (size_t)sy * (size_t)sw * 4;
+        for (int x = 0; x < grid_w; x++) {
+            int sx = sx_lut[x];
+            if (sx < 0) {
+                dst[x * 3 + 0] = 0;
+                dst[x * 3 + 1] = 0;
+                dst[x * 3 + 2] = 0;
+            } else {
+                const uint8_t *p = srow + (size_t)sx * 4;
+                dst[x * 3 + 0] = p[0];
+                dst[x * 3 + 1] = p[1];
+                dst[x * 3 + 2] = p[2];
+            }
+        }
+    }
+    free(sx_lut);
 }
 
 void ma_srgb_rgb24_to_lstar_mt(MaWorkerPool *pool, const uint8_t *rgb, int w, int h,
@@ -2402,6 +2626,7 @@ MaError ma_preprocess_work(const MaImage *src, const MaConfig *cfg,
     out->light_theme = light_theme;
     out->full_box = (vs != NULL && vs->full_box);
     out->owns_buffers = (vs == NULL);
+    out->cell_rgb = (vs && vs->color_active) ? vs->cell_rgb : NULL;
     return MA_OK;
 }
 

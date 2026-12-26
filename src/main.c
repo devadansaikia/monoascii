@@ -25,6 +25,8 @@ static void print_usage(const char *prog) {
         "  -m, --mode <name>         auto | hybrid | pure | tonal | edge | ink\n"
         "      --fg <#RRGGBB>        Foreground ink hex color\n"
         "      --bg <#RRGGBB>        Background hex color\n"
+        "      --color <mode>        none | vivid | mask (default: none)\n"
+        "      --color-sat <f>       Color saturation 0..2 (default: 1.15 for vivid/mask)\n"
         "      --invert              Flip ink polarity\n\n"
         "Typography & Grid:\n"
         "  -f, --font <name|path>    Monospace font (default: JetBrains Mono / monospace)\n"
@@ -374,6 +376,19 @@ int main(int argc, char **argv) {
             NEED_ARG();
             if (!parse_hex_rgb(argv[++i], cfg.bg)) {
                 fprintf(stderr, "error: --bg wants #RRGGBB\n");
+                return 2;
+            }
+        } else if (strcmp(a, "--color") == 0) {
+            NEED_ARG();
+            const char *cm = argv[++i];
+            if (strcasecmp(cm, "none") == 0) cfg.color_mode = MA_COLOR_NONE;
+            else if (strcasecmp(cm, "vivid") == 0) cfg.color_mode = MA_COLOR_VIVID;
+            else if (strcasecmp(cm, "mask") == 0) cfg.color_mode = MA_COLOR_MASK;
+            else { fprintf(stderr, "error: --color must be none, vivid, or mask\n"); return 2; }
+        } else if (strcmp(a, "--color-sat") == 0) {
+            NEED_ARG();
+            if (!parse_float(argv[++i], &cfg.color_sat) || cfg.color_sat < 0.0f || cfg.color_sat > 2.0f) {
+                fprintf(stderr, "error: --color-sat must be 0..2\n");
                 return 2;
             }
         } else if (strcmp(a, "--invert") == 0) {

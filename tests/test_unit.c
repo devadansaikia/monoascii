@@ -29,6 +29,8 @@ static void test_config_and_themes(void) {
     assert(cfg.mode == MA_MODE_AUTO);
     assert(cfg.video_crf == 31);
     assert(cfg.video_pix_fmt == NULL);
+    assert(cfg.color_mode == MA_COLOR_NONE);
+    assert(cfg.color_sat < 0.0f);
     assert(cfg.fg[0] == 236 && cfg.bg[0] == 11);
 
     size_t n_themes = 0;
@@ -501,6 +503,103 @@ static void test_video_pipeline_and_temporal_lock(void) {
     unlink(out_mp4);
 }
 
+static void measure_region_chroma(const MaImage *img, int x0, int x1,
+                                  double *out_max_cd, double *out_mean_b_minus_r) {
+    double max_cd = 0.0, sum_br = 0.0;
+    size_t cnt = 0;
+    for (int y = 0; y < img->height; y++) {
+        for (int x = x0; x < x1; x++) {
+            const uint8_t *p = img->rgba + ((size_t)y * (size_t)img->width + (size_t)x) * 4;
+            int r = p[0], g = p[1], b = p[2];
+            int mx = (r > g ? (r > b ? r : b) : (g > b ? g : b));
+            int mn = (r < g ? (r < b ? r : b) : (g < b ? g : b));
+            int cd = mx - mn;
+            if ((double)cd > max_cd) max_cd = (double)cd;
+            sum_br += (double)(b - r);
+            cnt++;
+        }
+    }
+    *out_max_cd = max_cd;
+    *out_mean_b_minus_r = (cnt > 0) ? (sum_br / (double)cnt) : 0.0;
+}
+
+static void test_color_modes_and_rgb_sampling(void) {
+    char in_ppm[256], out_png[256], out_svg[256], out_ansi[256];
+    make_tmp_path(in_ppm, sizeof(in_ppm), "color_in.ppm");
+    make_tmp_path(out_png, sizeof(out_png), "color_out.png");
+    make_tmp_path(out_svg, sizeof(out_svg), "color_out.svg");
+    make_tmp_path(out_ansi, sizeof(out_ansi), "color_out.ansi");
+
+    /* Left half neutral bright gray, right half saturated cyan */
+    const int W = 160, H = 96;
+    FILE *fp = fopen(in_ppm, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "P6\n%d %d\n255\n", W, H);
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            uint8_t px[3];
+            if (x < W / 2) { px[0] = 180; px[1] = 180; px[2] = 180; }
+            else           { px[0] = 20;  px[1] = 210; px[2] = 240; }
+            fwrite(px, 1, 3, fp);
+        }
+    }
+    fclose(fp);
+
+    MaConfig cfg;
+    ma_config_default(&cfg);
+    cfg.width = W;
+    cfg.height = H;
+    cfg.font_size = 10;
+    cfg.auto_tone = false;
+
+    MaImage img = {0};
+    double l_cd = 0, r_cd = 0, l_br = 0, r_br = 0;
+
+    /* none: strictly neutral R==G==B */
+    cfg.color_mode = MA_COLOR_NONE;
+    assert(ma_process_file(in_ppm, out_png, &cfg, NULL) == MA_OK);
+    assert(ma_image_load(out_png, 0, 0, &img) == MA_OK);
+    measure_region_chroma(&img, 0, W, &r_cd, &r_br);
+    assert(r_cd == 0.0);
+    ma_image_free(&img);
+
+    /* vivid: peak-normalized bright cyan on right, neutral gray left stays monochrome */
+    cfg.color_mode = MA_COLOR_VIVID;
+    assert(ma_process_file(in_ppm, out_png, &cfg, NULL) == MA_OK);
+    assert(ma_image_load(out_png, 0, 0, &img) == MA_OK);
+    measure_region_chroma(&img, 4, W / 2 - 12, &l_cd, &l_br);
+    measure_region_chroma(&img, W / 2 + 12, W - 4, &r_cd, &r_br);
+    assert(l_cd == 0.0 && r_cd > 150.0 && r_br > 45.0);
+    ma_image_free(&img);
+
+    /* mask: per-pixel stencil preserves neutral left and bright cyan right */
+    cfg.color_mode = MA_COLOR_MASK;
+    assert(ma_process_file(in_ppm, out_png, &cfg, NULL) == MA_OK);
+    assert(ma_image_load(out_png, 0, 0, &img) == MA_OK);
+    measure_region_chroma(&img, 4, W / 2 - 12, &l_cd, &l_br);
+    measure_region_chroma(&img, W / 2 + 12, W - 4, &r_cd, &r_br);
+    assert(l_cd <= 4.0 && r_cd > 150.0 && r_br > 50.0);
+    ma_image_free(&img);
+
+    /* mask + bloom: keeps blacks dark and preserves strong cyan chroma */
+    cfg.bloom = 0.25f;
+    assert(ma_process_file(in_ppm, out_png, &cfg, NULL) == MA_OK);
+    assert(ma_image_load(out_png, 0, 0, &img) == MA_OK);
+    measure_region_chroma(&img, W / 2 + 12, W - 4, &r_cd, &r_br);
+    assert(r_cd > 150.0 && r_br > 60.0);
+    ma_image_free(&img);
+    cfg.bloom = 0.0f;
+
+    /* SVG & 24-bit ANSI exports work cleanly in color mode */
+    assert(ma_process_file(in_ppm, out_svg, &cfg, NULL) == MA_OK);
+    assert(ma_process_file(in_ppm, out_ansi, &cfg, NULL) == MA_OK);
+
+    unlink(in_ppm);
+    unlink(out_png);
+    unlink(out_svg);
+    unlink(out_ansi);
+}
+
 int main(void) {
     printf("Running monoascii unit tests...\n");
     RUN_TEST(test_config_and_themes);
@@ -512,6 +611,7 @@ int main(void) {
     RUN_TEST(test_auto_tone_hybrid_and_pure_mode);
     RUN_TEST(test_light_backdrop_vs_bright_photo_auto);
     RUN_TEST(test_video_pipeline_and_temporal_lock);
+    RUN_TEST(test_color_modes_and_rgb_sampling);
     printf("All %d unit tests passed.\n", g_pass);
     return 0;
 }
