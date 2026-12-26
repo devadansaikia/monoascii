@@ -628,14 +628,46 @@ impl PresetDisplay {
 
 impl PresetStore {
     pub fn config_path() -> Option<PathBuf> {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
+        #[cfg(target_os = "windows")]
         {
-            return Some(PathBuf::from(xdg).join("monoascii").join("presets.json"));
+            if let Some(appdata) = std::env::var_os("APPDATA")
+                && !appdata.is_empty()
+            {
+                return Some(PathBuf::from(appdata).join("monoascii").join("presets.json"));
+            }
+            return std::env::var_os("USERPROFILE")
+                .filter(|h| !h.is_empty())
+                .map(|h| {
+                    PathBuf::from(h)
+                        .join("AppData")
+                        .join("Roaming")
+                        .join("monoascii")
+                        .join("presets.json")
+                });
         }
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join(".config").join("monoascii").join("presets.json"))
+        #[cfg(target_os = "macos")]
+        {
+            return std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| {
+                    PathBuf::from(h)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("monoascii")
+                        .join("presets.json")
+                });
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+                && !xdg.is_empty()
+            {
+                return Some(PathBuf::from(xdg).join("monoascii").join("presets.json"));
+            }
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".config").join("monoascii").join("presets.json"))
+        }
     }
 
     pub fn load_default() -> Self {

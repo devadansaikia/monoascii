@@ -78,9 +78,26 @@ impl Default for VideoExportOptions {
     }
 }
 
+pub fn exe_name(base: &str) -> String {
+    format!("{base}{}", std::env::consts::EXE_SUFFIX)
+}
+
+pub fn hide_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Locate the native `monoascii` CLI binary cleanly.
 /// Precedence: `MONOASCII_BIN` env -> exe-relative repo `build/monoascii` -> `./build/monoascii` -> `PATH`.
 pub fn discover_monoascii_bin() -> Option<PathBuf> {
+    let bin_name = exe_name("monoascii");
     if let Some(env_bin) = std::env::var_os("MONOASCII_BIN") {
         let p = PathBuf::from(env_bin);
         if p.is_file() {
@@ -88,7 +105,13 @@ pub fn discover_monoascii_bin() -> Option<PathBuf> {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        for rel in ["../../build/monoascii", "../../../build/monoascii", "../build/monoascii", "monoascii"] {
+        let cands = [
+            format!("../../build/{bin_name}"),
+            format!("../../../build/{bin_name}"),
+            format!("../build/{bin_name}"),
+            bin_name.clone(),
+        ];
+        for rel in &cands {
             if let Some(dir) = exe.parent() {
                 let cand = dir.join(rel);
                 if cand.is_file() {
@@ -97,13 +120,13 @@ pub fn discover_monoascii_bin() -> Option<PathBuf> {
             }
         }
     }
-    let cwd_cand = PathBuf::from("build/monoascii");
+    let cwd_cand = PathBuf::from("build").join(&bin_name);
     if cwd_cand.is_file() {
         return Some(cwd_cand);
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("monoascii");
+            let cand = dir.join(&bin_name);
             if cand.is_file() {
                 return Some(cand);
             }
@@ -156,7 +179,6 @@ pub struct ExportProgress {
     pub done_frames: u64,
     pub total_frames: u64,
     pub elapsed_secs: f64,
-    pub output_path: PathBuf,
     pub finished: bool,
     pub cancelled: bool,
     pub error: Option<String>,
@@ -209,6 +231,7 @@ impl VideoExportHandle {
         let args = build_video_cli_args(input_path, &output_path, Some(src_dims), params, opts);
 
         let mut cmd = Command::new(&bin);
+        hide_console_window(&mut cmd);
         cmd.args(&args)
             .env("MA_PROGRESS", "1")
             .stdout(Stdio::null())
@@ -225,7 +248,6 @@ impl VideoExportHandle {
             done_frames: 0,
             total_frames: total_frames_hint,
             elapsed_secs: 0.0,
-            output_path: output_path.clone(),
             finished: false,
             cancelled: false,
             error: None,
@@ -339,5 +361,12 @@ mod tests {
         assert_eq!(parse_progress_line("frame= 88 fps=24.0"), Some((88, 0)));
         assert_eq!(parse_progress_line("Encoding 59%"), Some((59, 100)));
         assert_eq!(parse_progress_line("random log line"), None);
+    }
+
+    #[test]
+    fn exe_name_uses_platform_suffix() {
+        let name = exe_name("monoascii");
+        assert!(name.starts_with("monoascii"));
+        assert!(name.ends_with(std::env::consts::EXE_SUFFIX));
     }
 }

@@ -3,57 +3,114 @@ use std::process::Command;
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let root_dir = manifest_dir.parent().expect("studio/ must sit inside monoascii repo");
+    let root_dir = manifest_dir
+        .parent()
+        .expect("studio/ must sit inside monoascii repo");
 
-    // Rebuild libmonoascii.a whenever C engine sources or headers change.
-    println!("cargo:rerun-if-changed={}", root_dir.join("Makefile").display());
-    for sub in ["src", "include"] {
-        let dir = root_dir.join(sub);
-        println!("cargo:rerun-if-changed={}", dir.display());
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if matches!(p.extension().and_then(|e| e.to_str()), Some("c" | "h")) {
-                    // main.c is only for the CLI binary, not libmonoascii.a
-                    if p.file_name().and_then(|n| n.to_str()) != Some("main.c") {
-                        println!("cargo:rerun-if-changed={}", p.display());
-                    }
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    let mut c_files = vec![
+        "src/image_io.c",
+        "src/font.c",
+        "src/preprocess.c",
+        "src/engine.c",
+        "src/palette.c",
+        "src/workers.c",
+    ];
+    // video.c uses POSIX fork/pipe/fcntl and is only needed by the CLI binary.
+    if target_os != "windows" {
+        c_files.push("src/video.c");
+    }
+
+    let mut build = cc::Build::new();
+    build.include(root_dir.join("include"));
+    build.warnings(false);
+
+    for rel in &c_files {
+        let path = root_dir.join(rel);
+        println!("cargo:rerun-if-changed={}", path.display());
+        build.file(path);
+    }
+    for hdr in ["include/monoascii.h", "include/ma_internal.h"] {
+        println!("cargo:rerun-if-changed={}", root_dir.join(hdr).display());
+    }
+
+    if target_env == "msvc" {
+        build.flag_if_supported("/std:c11");
+        build.flag_if_supported("/O2");
+    } else {
+        build.flag("-std=c99");
+        build.flag("-O3");
+        build.flag_if_supported("-ftree-vectorize");
+        build.flag_if_supported("-fno-math-errno");
+        build.flag_if_supported("-ffp-contract=fast");
+        if target_os != "windows" {
+            build.define("_POSIX_C_SOURCE", Some("200809L"));
+        }
+    }
+
+    // Resolve system C library include/link flags via pkg-config when available.
+    let libs = ["freetype2", "fontconfig", "libpng", "libjpeg", "libwebp"];
+    if let Ok(output) = Command::new("pkg-config")
+        .arg("--cflags")
+        .args(libs)
+        .output()
+        && output.status.success()
+    {
+        for token in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            if let Some(inc) = token.strip_prefix("-I") {
+                build.include(inc);
+            } else if let Some(def) = token.strip_prefix("-D") {
+                if let Some((k, v)) = def.split_once('=') {
+                    build.define(k, Some(v));
+                } else {
+                    build.define(def, None);
+                }
+            }
+        }
+    } else if target_os == "macos" {
+        for base in ["/opt/homebrew/include", "/usr/local/include"] {
+            let p = PathBuf::from(base);
+            if p.is_dir() {
+                build.include(&p);
+                let ft = p.join("freetype2");
+                if ft.is_dir() {
+                    build.include(ft);
                 }
             }
         }
     }
 
-    let status = Command::new("make")
-        .current_dir(root_dir)
-        .arg("libmonoascii.a")
-        .status()
-        .expect("failed to invoke `make libmonoascii.a`");
-    assert!(status.success(), "make libmonoascii.a failed");
+    build.compile("monoascii");
 
-    println!("cargo:rustc-link-search=native={}", root_dir.display());
-    println!("cargo:rustc-link-lib=static=monoascii");
-
-    // Resolve system library link flags via pkg-config to match root Makefile.
-    let libs = ["freetype2", "fontconfig", "libpng", "libjpeg", "libwebp"];
-    let output = Command::new("pkg-config")
+    if let Ok(output) = Command::new("pkg-config")
         .arg("--libs")
         .args(libs)
         .output()
-        .expect("failed to run pkg-config");
-    assert!(
-        output.status.success(),
-        "pkg-config failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for token in stdout.split_whitespace() {
-        if let Some(dir) = token.strip_prefix("-L") {
-            println!("cargo:rustc-link-search=native={dir}");
-        } else if let Some(lib) = token.strip_prefix("-l") {
+        && output.status.success()
+    {
+        for token in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            if let Some(dir) = token.strip_prefix("-L") {
+                println!("cargo:rustc-link-search=native={dir}");
+            } else if let Some(lib) = token.strip_prefix("-l") {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
+    } else if target_os == "macos" {
+        for dir in ["/opt/homebrew/lib", "/usr/local/lib"] {
+            if PathBuf::from(dir).is_dir() {
+                println!("cargo:rustc-link-search=native={dir}");
+            }
+        }
+        for lib in ["freetype", "fontconfig", "png", "jpeg", "webp"] {
             println!("cargo:rustc-link-lib={lib}");
         }
     }
+
     println!("cargo:rustc-link-lib=z");
-    println!("cargo:rustc-link-lib=m");
-    println!("cargo:rustc-link-lib=pthread");
+    if target_os != "windows" {
+        println!("cargo:rustc-link-lib=m");
+        println!("cargo:rustc-link-lib=pthread");
+    }
 }

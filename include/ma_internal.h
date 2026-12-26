@@ -5,6 +5,22 @@
 #include <pthread.h>
 #include <time.h>
 
+/* Portable x86-64 runtime AVX2+FMA dispatch (zero -mavx2 required in CFLAGS). */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define MA_HAS_RUNTIME_AVX2 1
+#define MA_TARGET_AVX2 __attribute__((target("avx2,fma")))
+static inline bool ma_cpu_avx2_fma(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+    }
+    return cached != 0;
+}
+#else
+#define MA_HAS_RUNTIME_AVX2 0
+static inline bool ma_cpu_avx2_fma(void) { return false; }
+#endif
+
 static inline double ma_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

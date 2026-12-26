@@ -5,11 +5,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef __AVX2__
+#if MA_HAS_RUNTIME_AVX2 || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
-#ifdef __AVX2__
+#if MA_HAS_RUNTIME_AVX2
+static inline MA_TARGET_AVX2 float hsum256_ps(__m256 v) {
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    return _mm_cvtss_f32(s1);
+}
+static inline MA_TARGET_AVX2 float hsum128_ps(__m128 s4) {
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    return _mm_cvtss_f32(s1);
+}
+#elif defined(__AVX2__)
 static inline float hsum256_ps(__m256 v) {
     __m128 hi = _mm256_extractf128_ps(v, 1);
     __m128 lo = _mm256_castps256_ps128(v);
@@ -248,6 +262,191 @@ static float sample_ext_patch(const float *ink, int gw, int gh, int cx, int cy) 
     return (float)(sum / 9.0);
 }
 
+#if MA_HAS_RUNTIME_AVX2
+static MA_TARGET_AVX2 void extract_zones_hog_avx2(
+    const MaWorkField *wf, const float * restrict zwt,
+    int px0, int py0, int cw, int ch, int gw, int gh,
+    bool need_orient_hog, bool interior, bool no_j,
+    float z_acc[12], float hog[16],
+    float *out_xx, float *out_xy, float *out_yy) {
+    __m256 z_lo = _mm256_setzero_ps();
+    __m128 z_hi = _mm_setzero_ps();
+    float sum_xx = 0.0f, sum_xy = 0.0f, sum_yy = 0.0f;
+    int x_split = cw >> 1;
+
+    for (int cy = 0; cy < ch; cy++) {
+        int y = py0 + cy;
+        int ym = interior ? (y - 1) : ((y > 0) ? y - 1 : 0);
+        int yp = interior ? (y + 1) : ((y + 1 < gh) ? y + 1 : gh - 1);
+        const float *rm = wf->ink + (size_t)ym * (size_t)gw;
+        const float *r0 = wf->ink + (size_t)y  * (size_t)gw;
+        const float *rp = wf->ink + (size_t)yp * (size_t)gw;
+        size_t row_off = (size_t)y * (size_t)gw + (size_t)px0;
+        size_t z_row = (size_t)cy * (size_t)cw;
+        int qy = (2 * cy + 1 >= ch) ? 1 : 0;
+
+        for (int cx = 0; cx < cw; cx++) {
+            int x = px0 + cx;
+            size_t idx = row_off + (size_t)cx;
+            float v = r0[x];
+            if (need_orient_hog && !no_j) {
+                sum_xx += wf->jxx[idx];
+                sum_xy += wf->jxy[idx];
+                sum_yy += wf->jyy[idx];
+            }
+            size_t zp = z_row + (size_t)cx;
+            const float *zp_w = zwt + zp * 16;
+            __m256 vv = _mm256_set1_ps(v);
+            z_lo = _mm256_fmadd_ps(vv, _mm256_loadu_ps(zp_w), z_lo);
+            z_hi = _mm_fmadd_ps(_mm256_castps256_ps128(vv), _mm_loadu_ps(zp_w + 8), z_hi);
+
+            if (need_orient_hog) {
+                int xm = interior ? (x - 1) : ((x > 0) ? x - 1 : 0);
+                int xp = interior ? (x + 1) : ((x + 1 < gw) ? x + 1 : gw - 1);
+                float tl = rm[xm], tc = rm[x], tr = rm[xp];
+                float ml = r0[xm],            mr = r0[xp];
+                float bl = rp[xm], bc = rp[x], br = rp[xp];
+                float gx_i = (3.0f * (tr - tl) + 10.0f * (mr - ml) + 3.0f * (br - bl)) * (1.0f / 16.0f);
+                float gy_i = (3.0f * (bl - tl) + 10.0f * (bc - tc) + 3.0f * (br - tr)) * (1.0f / 16.0f);
+                if (no_j) {
+                    sum_xx += gx_i * gx_i;
+                    sum_xy += gx_i * gy_i;
+                    sum_yy += gy_i * gy_i;
+                }
+                float mag2_i = gx_i * gx_i + gy_i * gy_i;
+                if (mag2_i > 1e-8f) {
+                    float mag_i = sqrtf(mag2_i);
+                    int qx = (cx >= x_split) ? 1 : 0;
+                    float bin_f = fast_atan_pi(gx_i, -gy_i) * 4.0f;
+                    int b0 = (int)bin_f & 3;
+                    int b1 = (b0 + 1) & 3;
+                    float frac = bin_f - (float)(int)bin_f;
+                    int qbase = (qy * 2 + qx) * 4;
+                    hog[qbase + b0] += mag_i * (1.0f - frac);
+                    hog[qbase + b1] += mag_i * frac;
+                }
+            }
+        }
+    }
+    _mm256_storeu_ps(z_acc, z_lo);
+    _mm_storeu_ps(z_acc + 8, z_hi);
+    *out_xx = sum_xx;
+    *out_xy = sum_xy;
+    *out_yy = sum_yy;
+}
+
+static MA_TARGET_AVX2 int match_candidates_avx2(
+    const CellFeat *f, const MaFontAtlas *atlas,
+    bool pure_binary, bool structured, float edge_gate, float smooth_mask,
+    float b_target, float w_tone, float w_shape, float w_hog, float w_orient,
+    const float s_target[12], const int *s_order, int lo_s, int hi_s) {
+    const MaGlyph *glyphs = atlas->glyphs;
+    int ng = atlas->count;
+    int best_idx = 0;
+    float best_cost = 1e30f;
+
+    __m256 v_st0 = _mm256_loadu_ps(s_target);
+    __m128 v_st1 = _mm_loadu_ps(s_target + 8);
+    __m256 v_hg0 = _mm256_loadu_ps(f->hog16);
+    __m256 v_hg1 = _mm256_loadu_ps(f->hog16 + 8);
+
+    int linear_i = 0;
+    while (s_order ? (lo_s >= 0 || hi_s < ng) : (linear_i < ng)) {
+        int gi;
+        if (!s_order) {
+            gi = linear_i++;
+        } else {
+            bool pick_hi = (hi_s < ng) &&
+                (lo_s < 0 ||
+                 ((pure_binary ? glyphs[s_order[hi_s]].pure_density : glyphs[s_order[hi_s]].density) - b_target <=
+                  b_target - (pure_binary ? glyphs[s_order[lo_s]].pure_density : glyphs[s_order[lo_s]].density)));
+            if (pick_hi) {
+                gi = s_order[hi_s];
+                const MaGlyph *g = &glyphs[gi];
+                float g_d = pure_binary ? g->pure_density : g->density;
+                float dt = b_target - g_d;
+                if (w_tone * (dt * dt) >= best_cost) { hi_s = ng; continue; }
+                hi_s++;
+            } else {
+                gi = s_order[lo_s];
+                const MaGlyph *g = &glyphs[gi];
+                float g_d = pure_binary ? g->pure_density : g->density;
+                float dt = b_target - g_d;
+                if (w_tone * (dt * dt) >= best_cost) { lo_s = -1; continue; }
+                lo_s--;
+            }
+        }
+
+        const MaGlyph *g = &glyphs[gi];
+        if (gi == 0 && edge_gate > 0.22f) continue;
+
+        float g_d = pure_binary ? g->pure_density : g->density;
+        float dt = b_target - g_d;
+        float cost = w_tone * (dt * dt);
+        if (cost >= best_cost) continue;
+
+        if (!pure_binary && smooth_mask > 0.32f) {
+            if (!g->shading_safe) cost += 0.030f * smooth_mask;
+            if (gi > 0) cost += 0.014f * smooth_mask * g->coherence;
+            if (cost >= best_cost) continue;
+        }
+
+        if (w_orient > 0.02f) {
+            float dot2 = f->ux * g->ux + f->uy * g->uy;
+            float align = 0.5f + 0.5f * dot2;
+            float e_ori = 1.0f - g->coherence * align;
+            cost += w_orient * e_ori;
+            if (cost >= best_cost) continue;
+        }
+
+        if (w_hog > 0.01f) {
+            __m256 hd = _mm256_fmadd_ps(v_hg1, _mm256_loadu_ps(g->hog16 + 8),
+                                        _mm256_mul_ps(v_hg0, _mm256_loadu_ps(g->hog16)));
+            float hdot = hsum256_ps(hd);
+            float hdiff = 1.0f - hdot;
+            if (hdiff < 0.0f) hdiff = 0.0f;
+            cost += w_hog * (0.5f * hdiff);
+            if (cost >= best_cost) continue;
+        }
+
+        if (w_shape > 0.01f) {
+            const float *sh0 = g->shape_sh[1];
+            __m256 d0 = _mm256_sub_ps(v_st0, _mm256_loadu_ps(sh0));
+            __m128 d1 = _mm_sub_ps(v_st1, _mm_loadu_ps(sh0 + 8));
+            __m256 sq8 = _mm256_mul_ps(d0, d0);
+            __m128 s4 = _mm_fmadd_ps(d1, d1, _mm_add_ps(_mm256_castps256_ps128(sq8), _mm256_extractf128_ps(sq8, 1)));
+            float ds0 = hsum128_ps(s4);
+            float best_ds = ds0 * (1.0f / 12.0f);
+            if ((pure_binary || (structured && edge_gate > 0.25f)) &&
+                (cost + w_shape * 0.058f < best_cost)) {
+                const float *shm = g->shape_sh[0];
+                const float *shp = g->shape_sh[2];
+                __m256 dm0 = _mm256_sub_ps(v_st0, _mm256_loadu_ps(shm));
+                __m128 dm1 = _mm_sub_ps(v_st1, _mm_loadu_ps(shm + 8));
+                __m256 dp0 = _mm256_sub_ps(v_st0, _mm256_loadu_ps(shp));
+                __m128 dp1 = _mm_sub_ps(v_st1, _mm_loadu_ps(shp + 8));
+                __m256 sqm = _mm256_mul_ps(dm0, dm0);
+                __m256 sqp = _mm256_mul_ps(dp0, dp0);
+                __m128 sm4 = _mm_fmadd_ps(dm1, dm1, _mm_add_ps(_mm256_castps256_ps128(sqm), _mm256_extractf128_ps(sqm, 1)));
+                __m128 sp4 = _mm_fmadd_ps(dp1, dp1, _mm_add_ps(_mm256_castps256_ps128(sqp), _mm256_extractf128_ps(sqp, 1)));
+                float c_m = 0.058f + hsum128_ps(sm4) * (1.0f / 12.0f);
+                float c_p = 0.058f + hsum128_ps(sp4) * (1.0f / 12.0f);
+                if (c_m < best_ds) best_ds = c_m;
+                if (c_p < best_ds) best_ds = c_p;
+            }
+            cost += w_shape * best_ds;
+            if (cost >= best_cost) continue;
+        }
+
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_idx = gi;
+        }
+    }
+    return best_idx;
+}
+#endif
+
 static void extract_cell_features(const MaWorkField *wf, const MaFontAtlas *atlas,
                                 const MaConfig *cfg, int gx, int gy,
                                 float black_gate, CellFeat *f) {
@@ -322,86 +521,95 @@ static void extract_cell_features(const MaWorkField *wf, const MaFontAtlas *atla
     bool need_orient_hog = (wf->resolved_mode != MA_MODE_TONAL);
     float sum_xx = 0.0f, sum_xy = 0.0f, sum_yy = 0.0f;
     float z_acc[12] = {0};
-#ifdef __AVX2__
-    __m256 z_lo = _mm256_setzero_ps();
-    __m128 z_hi = _mm_setzero_ps();
-#endif
     float hog[16] = {0};
     bool interior = (px0 > 0 && px0 + cw < gw && py0 > 0 && py0 + ch < gh);
     bool no_j = (wf->jxx == NULL);
     int x_split = cw >> 1;
 
-    for (int cy = 0; cy < ch; cy++) {
-        int y = py0 + cy;
-        int ym = interior ? (y - 1) : ((y > 0) ? y - 1 : 0);
-        int yp = interior ? (y + 1) : ((y + 1 < gh) ? y + 1 : gh - 1);
-        const float *rm = wf->ink + (size_t)ym * (size_t)gw;
-        const float *r0 = wf->ink + (size_t)y  * (size_t)gw;
-        const float *rp = wf->ink + (size_t)yp * (size_t)gw;
-        size_t row_off = (size_t)y * (size_t)gw + (size_t)px0;
-        size_t z_row = (size_t)cy * (size_t)cw;
-        int qy = (2 * cy + 1 >= ch) ? 1 : 0;
-
-        for (int cx = 0; cx < cw; cx++) {
-            int x = px0 + cx;
-            size_t idx = row_off + (size_t)cx;
-            float v = r0[x];
-            if (need_orient_hog && !no_j) {
-                sum_xx += wf->jxx[idx];
-                sum_xy += wf->jxy[idx];
-                sum_yy += wf->jyy[idx];
-            }
-
-            size_t zp = z_row + (size_t)cx;
-            if (zwt) {
-                const float *zp_w = zwt + zp * 16;
-#ifdef __AVX2__
-                __m256 vv = _mm256_set1_ps(v);
-                z_lo = _mm256_fmadd_ps(vv, _mm256_loadu_ps(zp_w), z_lo);
-                z_hi = _mm_fmadd_ps(_mm256_castps256_ps128(vv), _mm_loadu_ps(zp_w + 8), z_hi);
-#else
-                for (int z = 0; z < 12; z++) z_acc[z] += v * zp_w[z];
+#if MA_HAS_RUNTIME_AVX2
+    if (zwt && ma_cpu_avx2_fma()) {
+        extract_zones_hog_avx2(wf, zwt, px0, py0, cw, ch, gw, gh,
+                               need_orient_hog, interior, no_j,
+                               z_acc, hog, &sum_xx, &sum_xy, &sum_yy);
+    } else
 #endif
-            } else {
-                for (int z = 0; z < 12; z++) {
-                    z_acc[z] += v * zw[(size_t)z * cell_px + zp];
-                }
-            }
+    {
+#ifdef __AVX2__
+        __m256 z_lo = _mm256_setzero_ps();
+        __m128 z_hi = _mm_setzero_ps();
+#endif
+        for (int cy = 0; cy < ch; cy++) {
+            int y = py0 + cy;
+            int ym = interior ? (y - 1) : ((y > 0) ? y - 1 : 0);
+            int yp = interior ? (y + 1) : ((y + 1 < gh) ? y + 1 : gh - 1);
+            const float *rm = wf->ink + (size_t)ym * (size_t)gw;
+            const float *r0 = wf->ink + (size_t)y  * (size_t)gw;
+            const float *rp = wf->ink + (size_t)yp * (size_t)gw;
+            size_t row_off = (size_t)y * (size_t)gw + (size_t)px0;
+            size_t z_row = (size_t)cy * (size_t)cw;
+            int qy = (2 * cy + 1 >= ch) ? 1 : 0;
 
-            if (need_orient_hog) {
-                int xm = interior ? (x - 1) : ((x > 0) ? x - 1 : 0);
-                int xp = interior ? (x + 1) : ((x + 1 < gw) ? x + 1 : gw - 1);
-                float tl = rm[xm], tc = rm[x], tr = rm[xp];
-                float ml = r0[xm],            mr = r0[xp];
-                float bl = rp[xm], bc = rp[x], br = rp[xp];
-                float gx_i = (3.0f * (tr - tl) + 10.0f * (mr - ml) + 3.0f * (br - bl)) * (1.0f / 16.0f);
-                float gy_i = (3.0f * (bl - tl) + 10.0f * (bc - tc) + 3.0f * (br - tr)) * (1.0f / 16.0f);
-                if (no_j) {
-                    sum_xx += gx_i * gx_i;
-                    sum_xy += gx_i * gy_i;
-                    sum_yy += gy_i * gy_i;
+            for (int cx = 0; cx < cw; cx++) {
+                int x = px0 + cx;
+                size_t idx = row_off + (size_t)cx;
+                float v = r0[x];
+                if (need_orient_hog && !no_j) {
+                    sum_xx += wf->jxx[idx];
+                    sum_xy += wf->jxy[idx];
+                    sum_yy += wf->jyy[idx];
                 }
-                float mag2_i = gx_i * gx_i + gy_i * gy_i;
-                if (mag2_i > 1e-8f) {
-                    float mag_i = sqrtf(mag2_i);
-                    int qx = (cx >= x_split) ? 1 : 0;
-                    float bin_f = fast_atan_pi(gx_i, -gy_i) * 4.0f;
-                    int b0 = (int)bin_f & 3;
-                    int b1 = (b0 + 1) & 3;
-                    float frac = bin_f - (float)(int)bin_f;
-                    int qbase = (qy * 2 + qx) * 4;
-                    hog[qbase + b0] += mag_i * (1.0f - frac);
-                    hog[qbase + b1] += mag_i * frac;
+
+                size_t zp = z_row + (size_t)cx;
+                if (zwt) {
+                    const float *zp_w = zwt + zp * 16;
+#ifdef __AVX2__
+                    __m256 vv = _mm256_set1_ps(v);
+                    z_lo = _mm256_fmadd_ps(vv, _mm256_loadu_ps(zp_w), z_lo);
+                    z_hi = _mm_fmadd_ps(_mm256_castps256_ps128(vv), _mm_loadu_ps(zp_w + 8), z_hi);
+#else
+                    for (int z = 0; z < 12; z++) z_acc[z] += v * zp_w[z];
+#endif
+                } else {
+                    for (int z = 0; z < 12; z++) {
+                        z_acc[z] += v * zw[(size_t)z * cell_px + zp];
+                    }
+                }
+
+                if (need_orient_hog) {
+                    int xm = interior ? (x - 1) : ((x > 0) ? x - 1 : 0);
+                    int xp = interior ? (x + 1) : ((x + 1 < gw) ? x + 1 : gw - 1);
+                    float tl = rm[xm], tc = rm[x], tr = rm[xp];
+                    float ml = r0[xm],            mr = r0[xp];
+                    float bl = rp[xm], bc = rp[x], br = rp[xp];
+                    float gx_i = (3.0f * (tr - tl) + 10.0f * (mr - ml) + 3.0f * (br - bl)) * (1.0f / 16.0f);
+                    float gy_i = (3.0f * (bl - tl) + 10.0f * (bc - tc) + 3.0f * (br - tr)) * (1.0f / 16.0f);
+                    if (no_j) {
+                        sum_xx += gx_i * gx_i;
+                        sum_xy += gx_i * gy_i;
+                        sum_yy += gy_i * gy_i;
+                    }
+                    float mag2_i = gx_i * gx_i + gy_i * gy_i;
+                    if (mag2_i > 1e-8f) {
+                        float mag_i = sqrtf(mag2_i);
+                        int qx = (cx >= x_split) ? 1 : 0;
+                        float bin_f = fast_atan_pi(gx_i, -gy_i) * 4.0f;
+                        int b0 = (int)bin_f & 3;
+                        int b1 = (b0 + 1) & 3;
+                        float frac = bin_f - (float)(int)bin_f;
+                        int qbase = (qy * 2 + qx) * 4;
+                        hog[qbase + b0] += mag_i * (1.0f - frac);
+                        hog[qbase + b1] += mag_i * frac;
+                    }
                 }
             }
         }
-    }
 #ifdef __AVX2__
-    if (zwt) {
-        _mm256_storeu_ps(z_acc, z_lo);
-        _mm_storeu_ps(z_acc + 8, z_hi);
-    }
+        if (zwt) {
+            _mm256_storeu_ps(z_acc, z_lo);
+            _mm_storeu_ps(z_acc + 8, z_hi);
+        }
 #endif
+    }
 
     if (need_orient_hog) {
         float hog_norm2 = 0.0f;
@@ -681,6 +889,14 @@ static void match_one_cell(const CellFeat *f, const MaFontAtlas *atlas,
             hi_s = l;
             lo_s = l - 1;
         }
+#if MA_HAS_RUNTIME_AVX2
+        if (ma_cpu_avx2_fma()) {
+            best_idx = match_candidates_avx2(f, atlas, pure_binary, structured, edge_gate, smooth_mask,
+                                             b_target, w_tone, w_shape, w_hog, w_orient,
+                                             s_target, s_order, lo_s, hi_s);
+            goto done_search;
+        }
+#endif
 #ifdef __AVX2__
         __m256 v_st0 = _mm256_loadu_ps(s_target);
         __m128 v_st1 = _mm_loadu_ps(s_target + 8);
@@ -818,6 +1034,9 @@ static void match_one_cell(const CellFeat *f, const MaFontAtlas *atlas,
             }
         }
     }
+#if MA_HAS_RUNTIME_AVX2
+done_search:
+#endif
 
     if (out_achieved) {
         float eff_gd = glyphs[best_idx].density;

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 
+use crate::export::{exe_name, hide_console_window};
 use crate::ffi;
 use crate::state::{StudioParams, playback_dims_and_font};
 use crate::worker::{SourceImage, bgra_to_render_image, rgba_to_render_image};
@@ -156,7 +157,9 @@ pub fn parse_ffprobe_output(raw: &str) -> Result<VideoInfo, String> {
 }
 
 pub fn probe_video(path: &Path) -> Result<VideoInfo, String> {
-    let out = Command::new("ffprobe")
+    let mut cmd = Command::new(exe_name("ffprobe"));
+    hide_console_window(&mut cmd);
+    let out = cmd
         .args([
             "-v",
             "error",
@@ -259,7 +262,9 @@ pub fn decode_single_frame(
     let ts = format!("{clamped_t:.4}");
     let vf = format!("scale={dw}:{dh}:flags=fast_bilinear");
 
-    let mut child = Command::new("ffmpeg")
+    let mut cmd = Command::new(exe_name("ffmpeg"));
+    hide_console_window(&mut cmd);
+    let mut child = cmd
         .args(["-hide_banner", "-v", "error", "-ss", &ts, "-i"])
         .arg(path)
         .args([
@@ -434,6 +439,60 @@ pub struct VideoPlayer {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+/// Cap preview playback frame rate to 30 fps so `ffmpeg` never software-scales
+/// 60 fps frames that would just be discarded by the live preview loop.
+pub fn playback_fps(source_fps: f64) -> f64 {
+    let f = if source_fps.is_finite() && source_fps > 0.0 {
+        source_fps
+    } else {
+        30.0
+    };
+    f.clamp(1.0, 30.0)
+}
+
+/// Reserve headroom for `ffmpeg -threads 2` and the compositor during live playback.
+/// Empirically on a 12-thread Intel Core 5 210H, 6 threads runs 1080p CRT at 32.0 fps
+/// with -29.9% total CPU work vs. 12 threads (164 vs 234 ms/f).
+pub fn playback_session_threads(online_cpus: usize) -> i32 {
+    online_cpus.saturating_sub(2).clamp(2, 6) as i32
+}
+
+/// Build arguments for the preview streaming `ffmpeg` child process.
+/// Note: `-hwaccel auto` / VAAPI was empirically slower + higher CPU on rawvideo RGB24 pipe
+/// output due to GPU->CPU readback (4K60: 1.30s/2.49s vs SW 0.56s/2.18s), so stay SW.
+pub fn build_preview_ffmpeg_args(
+    path: &Path,
+    start_secs: f64,
+    source_fps: f64,
+    dw: u32,
+    dh: u32,
+) -> Vec<String> {
+    let ts = format!("{start_secs:.4}");
+    let vf = if source_fps > 30.0 {
+        format!("fps=30,scale={dw}:{dh}:flags=fast_bilinear")
+    } else {
+        format!("scale={dw}:{dh}:flags=fast_bilinear")
+    };
+    vec![
+        "-hide_banner".to_string(),
+        "-v".to_string(),
+        "error".to_string(),
+        "-threads".to_string(),
+        "2".to_string(),
+        "-ss".to_string(),
+        ts,
+        "-i".to_string(),
+        path.to_string_lossy().into_owned(),
+        "-vf".to_string(),
+        vf,
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pix_fmt".to_string(),
+        "rgb24".to_string(),
+        "-".to_string(),
+    ]
+}
+
 impl VideoPlayer {
     pub fn start(
         path: PathBuf,
@@ -453,8 +512,12 @@ impl VideoPlayer {
         let handle = thread::Builder::new()
             .name("monoascii-player".into())
             .spawn(move || {
-                let mut session = ffi::Session::new(0).ok();
-                let fps = info.fps.clamp(1.0, 120.0);
+                let cpus = thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4);
+                let sess_threads = playback_session_threads(cpus);
+                let mut session = ffi::Session::new(sess_threads).ok();
+                let fps = playback_fps(info.fps);
                 let frame_interval = Duration::from_secs_f64(1.0 / fps);
                 let mut cur_t = if info.duration_secs > 0.0 {
                     start_secs.clamp(0.0, (info.duration_secs - 0.001).max(0.0))
@@ -475,13 +538,12 @@ impl VideoPlayer {
                     let frame_bytes = (dw as usize) * (dh as usize) * 3;
                     rgb.resize(frame_bytes, 0);
                     rgba.resize((dw as usize) * (dh as usize) * 4, 255);
-                    let vf = format!("scale={dw}:{dh}:flags=fast_bilinear");
 
-                    let ts = format!("{cur_t:.4}");
-                    let spawn_res = Command::new("ffmpeg")
-                        .args(["-hide_banner", "-v", "error", "-ss", &ts, "-i"])
-                        .arg(&path)
-                        .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                    let ff_args = build_preview_ffmpeg_args(&path, cur_t, info.fps, dw, dh);
+                    let mut cmd = Command::new(exe_name("ffmpeg"));
+                    hide_console_window(&mut cmd);
+                    let spawn_res = cmd
+                        .args(&ff_args)
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null())
                         .spawn();
@@ -564,7 +626,7 @@ impl VideoPlayer {
                         };
 
                         if session.is_none() {
-                            session = ffi::Session::new(0).ok();
+                            session = ffi::Session::new(sess_threads).ok();
                         }
                         if let Some(sess) = session.as_mut()
                             && let Ok(rendered) = sess.render_bgra(
@@ -715,5 +777,22 @@ duration=5.500000
         assert_eq!(format_timestamp(2.44), "00:02.4");
         assert_eq!(format_timestamp(83.52), "01:23.5");
         assert_eq!(format_timestamp(f64::NAN), "00:00.0");
+    }
+
+    #[test]
+    fn preview_ffmpeg_args_cap_fps_and_threads() {
+        assert_eq!(playback_fps(60.0), 30.0);
+        assert_eq!(playback_fps(24.0), 24.0);
+        assert_eq!(playback_fps(0.0), 30.0);
+        assert_eq!(playback_session_threads(12), 6);
+        assert_eq!(playback_session_threads(4), 2);
+
+        let args60 = build_preview_ffmpeg_args(Path::new("loop.mp4"), 1.25, 60.0, 1920, 1080);
+        assert!(args60.windows(2).any(|w| w == ["-threads", "2"]));
+        assert!(args60.iter().any(|a| a == "fps=30,scale=1920:1080:flags=fast_bilinear"));
+
+        let args24 = build_preview_ffmpeg_args(Path::new("film.mp4"), 0.0, 24.0, 1920, 1080);
+        assert!(args24.windows(2).any(|w| w == ["-threads", "2"]));
+        assert!(args24.iter().any(|a| a == "scale=1920:1080:flags=fast_bilinear"));
     }
 }

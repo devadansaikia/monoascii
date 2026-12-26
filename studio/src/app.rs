@@ -14,6 +14,7 @@ use crate::export::{
     ExportProgress, VideoExportHandle, VideoExportOptions, VideoFormat, VideoPixFmt, VideoQuality,
 };
 use crate::ffi::{self, MaCharsetPreset, MaColorMode, MaRenderMode};
+use crate::folder::{FolderIndex, ThumbCache, ThumbState, ThumbWorker, quick_save_path};
 use crate::presets::{
     PresetDisplay, PresetFilter, PresetStore, SavedParams, UI_SCALE_DEFAULT, format_import_toast,
     slug_filename, step_ui_scale,
@@ -60,6 +61,8 @@ pub enum BareKeyAction {
     None,
     CompareHold,
     TogglePlay,
+    PrevFile,
+    NextFile,
 }
 
 pub fn resolve_bare_key_action(
@@ -74,6 +77,8 @@ pub fn resolve_bare_key_action(
     match key {
         "c" => BareKeyAction::CompareHold,
         "space" if has_video => BareKeyAction::TogglePlay,
+        "[" => BareKeyAction::PrevFile,
+        "]" => BareKeyAction::NextFile,
         _ => BareKeyAction::None,
     }
 }
@@ -133,6 +138,7 @@ enum FocusedInput {
     SliderEdit(SliderId),
     LookSearch,
     PickerSearch,
+    FolderSearch,
     SaveName,
     RenameName,
     FontSearch,
@@ -141,6 +147,8 @@ enum FocusedInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Overlay {
     None,
+    OpenMenu,
+    FolderBrowser,
     LookPicker,
     PresetsMenu,
     SavePreset,
@@ -293,6 +301,12 @@ pub struct MonoasciiStudio {
     tracks: SliderTracks,
 
     input_path: Option<PathBuf>,
+    folder: FolderIndex,
+    folder_search: TextInputState,
+    folder_highlight: usize,
+    thumb_cache: ThumbCache,
+    thumb_worker: ThumbWorker,
+    thumb_gen: u64,
     source: Option<std::sync::Arc<SourceImage>>,
     rendered: Option<std::sync::Arc<RenderImage>>,
     playback_source_preview: Option<std::sync::Arc<RenderImage>>,
@@ -367,6 +381,7 @@ impl MonoasciiStudio {
     pub fn new(initial_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let (worker, rx) = RenderWorker::spawn();
         let (seek_worker, seek_rx) = VideoFrameWorker::spawn();
+        let (thumb_worker, thumb_rx) = ThumbWorker::spawn();
         let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
         let playback_frame_slot: Arc<Mutex<Option<PlaybackFrame>>> = Arc::new(Mutex::new(None));
         let fonts = enumerate_mono_fonts();
@@ -507,6 +522,40 @@ impl MonoasciiStudio {
         })
         .detach();
 
+        // Lazy thumbnail completion consumer (updates cache; refreshes UI only when browser open)
+        cx.spawn(async move |this, cx| {
+            let mut thumb_rx = thumb_rx;
+            loop {
+                let (res, ret_rx) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let r = thumb_rx.recv().ok();
+                        (r, thumb_rx)
+                    })
+                    .await;
+                thumb_rx = ret_rx;
+                let Some(t) = res else { break };
+                let ok = this.update(cx, |studio, cx| {
+                    if t.generation != studio.thumb_gen {
+                        if let Some(img) = t.image {
+                            cx.drop_image(img, None);
+                        }
+                        return;
+                    }
+                    if let Some(old) = studio.thumb_cache.insert_result(t.path, t.image) {
+                        cx.drop_image(old, None);
+                    }
+                    if studio.overlay == Overlay::FolderBrowser {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let mut studio = Self {
             focus_handle,
             worker,
@@ -515,6 +564,12 @@ impl MonoasciiStudio {
             fonts,
             tracks: SliderTracks::new(),
             input_path: None,
+            folder: FolderIndex::default(),
+            folder_search: TextInputState::new("", 64, false, false),
+            folder_highlight: 0,
+            thumb_cache: ThumbCache::default(),
+            thumb_gen: thumb_worker.current_gen(),
+            thumb_worker,
             source: None,
             rendered: None,
             playback_source_preview: None,
@@ -770,12 +825,81 @@ impl MonoasciiStudio {
         cx.notify();
     }
 
-    fn open_media_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn open_folder_path(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let idx = FolderIndex::scan_dir(&dir);
+        if idx.is_empty() {
+            self.show_toast("No supported images or videos in folder".to_string(), 2400, cx);
+            return;
+        }
+        let first_path = idx.entries[0].path.clone();
+        self.folder = idx;
+        self.open_media_file_only(first_path, cx);
+    }
+
+    fn open_media_file_only(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match classify_path(&path) {
             Some(MediaKind::PresetJson) => self.import_presets_from_path(path, cx),
             Some(MediaKind::Video) => self.load_video(path, cx),
             Some(MediaKind::Image) | None => self.load_image(path, cx),
         }
+    }
+
+    fn open_media_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if path.is_dir() {
+            self.open_folder_path(path, cx);
+            return;
+        }
+        if matches!(classify_path(&path), Some(MediaKind::Image | MediaKind::Video)) {
+            self.folder = FolderIndex::index_for_file(&path);
+        }
+        self.open_media_file_only(path, cx);
+    }
+
+    fn step_folder_file(&mut self, dir: i32, cx: &mut Context<Self>) {
+        let Some((next_idx, entry)) = self.folder.step_entry(dir) else {
+            return;
+        };
+        if next_idx == self.folder.current && self.folder.len() <= 1 {
+            return;
+        }
+        let path = entry.path.clone();
+        self.folder.current = next_idx;
+        self.open_media_file_only(path, cx);
+    }
+
+    fn open_folder_browser(&mut self, cx: &mut Context<Self>) {
+        self.overlay = Overlay::FolderBrowser;
+        self.folder_search.clear();
+        self.folder_highlight = self.folder.current;
+        self.focused_input = FocusedInput::FolderSearch;
+        self.compare_held = false;
+
+        // Lazily request thumbnails ONLY when FolderBrowser opens.
+        let dropped = self.thumb_cache.reset_if_dir_changed(self.folder.dir.as_deref());
+        if !dropped.is_empty() {
+            for img in dropped {
+                cx.drop_image(img, None);
+            }
+            self.thumb_gen = self.thumb_worker.cancel_active();
+        }
+        let tgen = self.thumb_gen;
+        for entry in &self.folder.entries {
+            if self.thumb_cache.get(&entry.path).is_none() {
+                self.thumb_cache.map.insert(entry.path.clone(), ThumbState::Pending);
+                self.thumb_worker.enqueue(tgen, entry.path.clone(), entry.kind);
+            }
+        }
+        cx.notify();
+    }
+
+    fn active_preset_slug(&self) -> String {
+        self.params
+            .active_preset_id
+            .as_deref()
+            .and_then(|id| self.store.resolve_display(id))
+            .map(|d| slug_filename(&d.title))
+            .filter(|s| !s.is_empty() && s != "preset")
+            .unwrap_or_else(|| "custom".to_string())
     }
 
     fn load_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -813,6 +937,74 @@ impl MonoasciiStudio {
         .detach();
     }
 
+    fn launch_video_export(
+        &mut self,
+        in_path: PathBuf,
+        info: VideoInfo,
+        out_path: PathBuf,
+        params: StudioParams,
+        opts: VideoExportOptions,
+        toast_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.export_handle.is_some() {
+            return;
+        }
+        match VideoExportHandle::spawn(
+            &in_path,
+            out_path.clone(),
+            (info.width, info.height),
+            info.frame_count,
+            &params,
+            opts,
+        ) {
+            Ok(handle) => {
+                let p_init = handle.progress.lock().unwrap().clone();
+                self.export_progress = Some(p_init);
+                self.export_handle = Some(handle);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err, 2800, cx);
+                return;
+            }
+        }
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let done = this.update(cx, |s, cx| {
+                    let Some(ref handle) = s.export_handle else {
+                        return true;
+                    };
+                    let snap = handle.progress.lock().unwrap().clone();
+                    if snap.finished {
+                        s.export_handle = None;
+                        s.export_progress = None;
+                        if snap.cancelled {
+                            s.show_toast("Export cancelled".to_string(), 1800, cx);
+                        } else if let Some(err) = snap.error {
+                            s.show_toast(format!("Export failed: {err}"), 3000, cx);
+                        } else {
+                            s.show_toast(toast_label.clone(), 2400, cx);
+                        }
+                        cx.notify();
+                        return true;
+                    }
+                    s.export_progress = Some(snap);
+                    cx.notify();
+                    false
+                });
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn start_video_export(&mut self, cx: &mut Context<Self>) {
         let (Some(in_path), Some(info)) = (self.input_path.clone(), self.video_info.clone()) else {
             return;
@@ -842,70 +1034,118 @@ impl MonoasciiStudio {
                 })
                 .await;
             let Some(out_path) = target else { return };
-
-            let started = this.update(cx, |s, cx| {
-                match VideoExportHandle::spawn(
-                    &in_path,
-                    out_path.clone(),
-                    (info.width, info.height),
-                    info.frame_count,
-                    &params,
+            let out_name = out_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("video")
+                .to_string();
+            let _ = this.update(cx, |s, cx| {
+                s.launch_video_export(
+                    in_path,
+                    info,
+                    out_path,
+                    params,
                     opts,
-                ) {
-                    Ok(handle) => {
-                        let p_init = handle.progress.lock().unwrap().clone();
-                        s.export_progress = Some(p_init);
-                        s.export_handle = Some(handle);
-                        cx.notify();
-                        true
-                    }
-                    Err(err) => {
-                        s.show_toast(err, 2800, cx);
-                        false
-                    }
-                }
+                    format!("Exported {out_name}"),
+                    cx,
+                );
             });
-            if !matches!(started, Ok(true)) {
+        })
+        .detach();
+    }
+
+    fn quick_save(&mut self, cx: &mut Context<Self>) {
+        let Some(in_path) = self.input_path.clone() else {
+            self.show_toast("Open an image or video first".to_string(), 1800, cx);
+            return;
+        };
+        let slug = self.active_preset_slug();
+
+        if let Some(info) = self.video_info.clone() {
+            if self.export_handle.is_some() {
                 return;
             }
+            let opts = self.export_opts;
+            let out_path = quick_save_path(&in_path, &slug, opts.format.ext());
+            if let Some(parent) = out_path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                self.show_toast(format!("Quick Save failed: {e}"), 2600, cx);
+                return;
+            }
+            let fname = out_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("video")
+                .to_string();
+            let params = self.params.clone();
+            self.launch_video_export(
+                in_path,
+                info,
+                out_path,
+                params,
+                opts,
+                format!("Saved monoascii/{fname}"),
+                cx,
+            );
+            return;
+        }
 
-            // Poll progress every 100ms until finished or cancelled.
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                let done = this.update(cx, |s, cx| {
-                    let Some(ref handle) = s.export_handle else {
-                        return true;
-                    };
-                    let snap = handle.progress.lock().unwrap().clone();
-                    if snap.finished {
-                        let out_name = snap
-                            .output_path
+        let Some(src) = self.source.clone() else {
+            self.show_toast("Open an image before saving".to_string(), 1800, cx);
+            return;
+        };
+        if self.exporting {
+            return;
+        }
+        let out_path = quick_save_path(&in_path, &slug, "png");
+        let params = self.params.clone();
+        self.exporting = true;
+        self.status_msg = Some("Quick saving...".to_string());
+        cx.notify();
+
+        let path_for_write = out_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(parent) = path_for_write.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create output dir: {e}"))?;
+                    }
+                    let (tw, th) = params.output.dimensions(src.width, src.height);
+                    let cfg = params.to_ma_config(tw, th, false);
+                    let rendered = ffi::render_memory(
+                        &src.rgba,
+                        src.width,
+                        src.height,
+                        cfg,
+                        params.font_path.as_deref(),
+                    )?;
+                    let img_buf =
+                        image::RgbaImage::from_raw(rendered.width, rendered.height, rendered.rgba)
+                            .ok_or_else(|| "failed to build PNG buffer".to_string())?;
+                    img_buf
+                        .save_with_format(&path_for_write, image::ImageFormat::Png)
+                        .map_err(|e| format!("failed to write PNG: {e}"))?;
+                    Ok::<(), String>(())
+                })
+                .await;
+
+            let _ = this.update(cx, |s, cx| {
+                s.exporting = false;
+                s.status_msg = None;
+                match result {
+                    Ok(()) => {
+                        let fname = out_path
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .unwrap_or("video")
-                            .to_string();
-                        s.export_handle = None;
-                        s.export_progress = None;
-                        if snap.cancelled {
-                            s.show_toast("Export cancelled".to_string(), 1800, cx);
-                        } else if let Some(err) = snap.error {
-                            s.show_toast(format!("Export failed: {err}"), 3000, cx);
-                        } else {
-                            s.show_toast(format!("Exported {out_name}"), 2400, cx);
-                        }
-                        cx.notify();
-                        return true;
+                            .unwrap_or("output.png");
+                        s.show_toast(format!("Saved monoascii/{fname}"), 2200, cx);
                     }
-                    s.export_progress = Some(snap);
-                    cx.notify();
-                    false
-                });
-                if !matches!(done, Ok(false)) {
-                    break;
+                    Err(err) => s.show_toast(format!("Quick Save failed: {err}"), 2800, cx),
                 }
-            }
+            });
         })
         .detach();
     }
@@ -1270,6 +1510,53 @@ impl MonoasciiStudio {
                 .await;
             if let Some(path) = picked {
                 let _ = this.update(cx, |s, cx| s.open_media_path(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn open_image_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |s, cx| s.open_media_path(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn open_video_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter("Videos", &["mp4", "mkv", "webm", "mov", "m4v", "avi", "gif"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |s, cx| s.open_media_path(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn open_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_folder() })
+                .await;
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |s, cx| s.open_folder_path(dir, cx));
             }
         })
         .detach();
@@ -1655,6 +1942,28 @@ impl MonoasciiStudio {
             cx.notify();
             return;
         }
+        if ctrl && key == "o" {
+            self.close_overlay_and_inputs();
+            if ev.keystroke.modifiers.shift {
+                self.open_folder_dialog(cx);
+            } else {
+                self.open_file_dialog(cx);
+            }
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "s" && !self.shortcuts_blocked() {
+            if ev.keystroke.modifiers.shift {
+                if self.video_info.is_some() {
+                    self.open_export_video_modal(cx);
+                } else {
+                    self.export_png(cx);
+                }
+            } else {
+                self.quick_save(cx);
+            }
+            return;
+        }
         if ctrl && (key == "b" || key == "[") {
             self.zen_mode = false;
             self.left_panel_open = !self.left_panel_open;
@@ -1712,6 +2021,38 @@ impl MonoasciiStudio {
                     self.focused_input = FocusedInput::None;
                     cx.notify();
                 } else if self.look_search.handle_key_event(ev) {
+                    cx.notify();
+                }
+                return;
+            }
+            FocusedInput::FolderSearch => {
+                let query = self.folder_search.text.clone();
+                let items: Vec<(usize, PathBuf)> = self
+                    .folder
+                    .filtered(&query)
+                    .into_iter()
+                    .map(|(i, e)| (i, e.path.clone()))
+                    .collect();
+                if key == "down" {
+                    if !items.is_empty() {
+                        self.folder_highlight = (self.folder_highlight + 1) % items.len();
+                    }
+                    cx.notify();
+                } else if key == "up" {
+                    if !items.is_empty() {
+                        self.folder_highlight =
+                            (self.folder_highlight + items.len() - 1) % items.len();
+                    }
+                    cx.notify();
+                } else if key == "enter" {
+                    if let Some((real_idx, path)) = items.get(self.folder_highlight).cloned() {
+                        self.folder.current = real_idx;
+                        self.close_overlay_and_inputs();
+                        self.open_media_file_only(path, cx);
+                        cx.notify();
+                    }
+                } else if self.folder_search.handle_key_event(ev) {
+                    self.folder_highlight = 0;
                     cx.notify();
                 }
                 return;
@@ -1868,6 +2209,16 @@ impl MonoasciiStudio {
             BareKeyAction::TogglePlay => {
                 self.toggle_video_playback(cx);
             }
+            BareKeyAction::PrevFile => {
+                if self.folder.len() > 1 {
+                    self.step_folder_file(-1, cx);
+                }
+            }
+            BareKeyAction::NextFile => {
+                if self.folder.len() > 1 {
+                    self.step_folder_file(1, cx);
+                }
+            }
             BareKeyAction::None => {}
         }
     }
@@ -2023,17 +2374,55 @@ impl MonoasciiStudio {
                             .text_color(rgb(0xf4f4f5))
                             .cursor_pointer()
                             .hover(|h| h.bg(rgb(0x25252c)).border_color(rgb(0x3a3a44)))
-                            .tooltip(make_tooltip("Open Image or Video"))
+                            .tooltip(make_tooltip("Open Image, Video, or Folder"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
                                     cx.stop_propagation();
-                                    this.open_file_dialog(cx);
+                                    if this.overlay == Overlay::OpenMenu {
+                                        this.close_overlay_and_inputs();
+                                    } else {
+                                        this.overlay = Overlay::OpenMenu;
+                                        this.focused_input = FocusedInput::None;
+                                        this.compare_held = false;
+                                    }
+                                    cx.notify();
                                 }),
                             )
                             .child(icon("icons/folder-open.svg", 0.88, rgb(0xe4e4e7)))
-                            .child("Open"),
+                            .child("Open")
+                            .child(icon("icons/chevron-down.svg", 0.68, rgb(0x71717a))),
                     )
+                    .child({
+                        let qs_disabled =
+                            self.input_path.is_none() || self.exporting || self.export_handle.is_some();
+                        div()
+                            .id("quick-save-top-btn")
+                            .w(rems(1.8))
+                            .h(rems(1.8))
+                            .flex_shrink_0()
+                            .rounded(px(4.0))
+                            .bg(rgb(0x16161a))
+                            .border_1()
+                            .border_color(rgb(0x25252c))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(qs_disabled, |d| d.opacity(0.4))
+                            .when(!qs_disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|h| h.bg(rgb(0x22222a)).border_color(rgb(0x3a3a44)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            this.quick_save(cx);
+                                        }),
+                                    )
+                            })
+                            .tooltip(make_tooltip("Quick Save Copy · Ctrl+S"))
+                            .child(icon("icons/save.svg", 0.84, rgb(0xd4d4d8)))
+                    })
                     .child(
                         div()
                             .text_size(rems(0.78))
@@ -2041,6 +2430,77 @@ impl MonoasciiStudio {
                             .truncate()
                             .child(filename),
                     )
+                    .when(self.folder.len() > 1, |el| {
+                        let count_label = format!(
+                            "{} / {}",
+                            self.folder.current + 1,
+                            self.folder.len()
+                        );
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(2.0))
+                                .child(icon_button(
+                                    "folder-prev-btn",
+                                    "icons/chevron-left.svg",
+                                    "Previous File · [",
+                                    false,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.step_folder_file(-1, cx);
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .id("folder-browser-pill")
+                                        .h(rems(1.55))
+                                        .px(rems(0.4))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x18181c))
+                                        .border_1()
+                                        .border_color(if self.overlay == Overlay::FolderBrowser {
+                                            rgb(0x71717a)
+                                        } else {
+                                            rgb(0x25252c)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(0.2))
+                                        .text_size(rems(0.68))
+                                        .font_family("monospace")
+                                        .text_color(rgb(0xd4d4d8))
+                                        .cursor_pointer()
+                                        .hover(|h| h.border_color(rgb(0x3f3f46)).bg(rgb(0x202028)))
+                                        .tooltip(make_tooltip("Browse Folder"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                if this.overlay == Overlay::FolderBrowser {
+                                                    this.close_overlay_and_inputs();
+                                                    cx.notify();
+                                                } else {
+                                                    this.open_folder_browser(cx);
+                                                }
+                                            }),
+                                        )
+                                        .child(count_label)
+                                        .child(icon("icons/chevron-down.svg", 0.62, rgb(0x71717a))),
+                                )
+                                .child(icon_button(
+                                    "folder-next-btn",
+                                    "icons/chevron-right.svg",
+                                    "Next File · ]",
+                                    false,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.step_folder_file(1, cx);
+                                    }),
+                                )),
+                        )
+                    })
                     .when(!telemetry.is_empty(), |el| {
                         el.child(
                             div()
@@ -2900,82 +3360,8 @@ impl MonoasciiStudio {
                         div()
                             .flex()
                             .gap(rems(0.36))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(rems(1.95))
-                                    .rounded(px(5.0))
-                                    .bg(rgb(0x1a1a1f))
-                                    .border_1()
-                                    .border_color(if self.copied_flash {
-                                        rgb(0xe4e4e7)
-                                    } else {
-                                        rgb(0x2a2a32)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(rems(0.35))
-                                    .text_size(rems(0.76))
-                                    .text_color(rgb(0xe4e4e7))
-                                    .cursor_pointer()
-                                    .hover(|h| h.bg(rgb(0x25252d)).border_color(rgb(0x3a3a44)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _ev, _win, cx| {
-                                            cx.stop_propagation();
-                                            this.copy_cli(cx);
-                                        }),
-                                    )
-                                    .child(icon(
-                                        if self.copied_flash {
-                                            "icons/check.svg"
-                                        } else {
-                                            "icons/terminal.svg"
-                                        },
-                                        0.85,
-                                        rgb(0xe4e4e7),
-                                    ))
-                                    .child(if self.copied_flash {
-                                        "Copied!"
-                                    } else {
-                                        "Copy CLI"
-                                    }),
-                            )
                             .when(self.video_info.is_some(), |el| {
                                 el.child(
-                                    div()
-                                        .flex_1()
-                                        .h(rems(1.95))
-                                        .rounded(px(5.0))
-                                        .bg(if self.export_handle.is_some() {
-                                            rgb(0xa1a1aa)
-                                        } else {
-                                            rgb(0xf4f4f5)
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(rems(0.32))
-                                        .text_size(rems(0.74))
-                                        .text_color(rgb(0x09090b))
-                                        .cursor_pointer()
-                                        .hover(|h| h.bg(rgb(0xffffff)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _ev, _win, cx| {
-                                                cx.stop_propagation();
-                                                this.open_export_video_modal(cx);
-                                            }),
-                                        )
-                                        .child(icon("icons/film.svg", 0.84, rgb(0x09090b)))
-                                        .child(if self.export_handle.is_some() {
-                                            "Exporting..."
-                                        } else {
-                                            "Export Video"
-                                        }),
-                                )
-                                .child(
                                     div()
                                         .id("snapshot-frame-png-btn")
                                         .w(rems(1.95))
@@ -3004,11 +3390,93 @@ impl MonoasciiStudio {
                                         .child(icon("icons/camera.svg", 0.86, rgb(0xe4e4e7))),
                                 )
                             })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(rems(1.95))
+                                    .px(rems(0.5))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(0x1a1a1f))
+                                    .border_1()
+                                    .border_color(if self.copied_flash {
+                                        rgb(0xe4e4e7)
+                                    } else {
+                                        rgb(0x2a2a32)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(rems(0.32))
+                                    .text_size(rems(0.74))
+                                    .whitespace_nowrap()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(rgb(0x25252d)).border_color(rgb(0x3a3a44)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            this.copy_cli(cx);
+                                        }),
+                                    )
+                                    .child(icon(
+                                        if self.copied_flash {
+                                            "icons/check.svg"
+                                        } else {
+                                            "icons/terminal.svg"
+                                        },
+                                        0.82,
+                                        rgb(0xe4e4e7),
+                                    ))
+                                    .child(if self.copied_flash {
+                                        "Copied!"
+                                    } else {
+                                        "Copy CLI"
+                                    }),
+                            )
+                            .when(self.video_info.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .h(rems(1.95))
+                                        .px(rems(0.68))
+                                        .rounded(px(5.0))
+                                        .bg(if self.export_handle.is_some() {
+                                            rgb(0xa1a1aa)
+                                        } else {
+                                            rgb(0xf4f4f5)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(rems(0.32))
+                                        .text_size(rems(0.74))
+                                        .whitespace_nowrap()
+                                        .text_color(rgb(0x09090b))
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(rgb(0xffffff)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                this.open_export_video_modal(cx);
+                                            }),
+                                        )
+                                        .child(icon("icons/film.svg", 0.82, rgb(0x09090b)))
+                                        .child(if self.export_handle.is_some() {
+                                            "Exporting..."
+                                        } else {
+                                            "Export Video"
+                                        }),
+                                )
+                            })
                             .when(self.video_info.is_none(), |el| {
                                 el.child(
                                     div()
                                         .flex_1()
                                         .h(rems(1.95))
+                                        .px(rems(0.65))
                                         .rounded(px(5.0))
                                         .bg(if self.exporting {
                                             rgb(0xa1a1aa)
@@ -3020,6 +3488,7 @@ impl MonoasciiStudio {
                                         .justify_center()
                                         .gap(rems(0.35))
                                         .text_size(rems(0.76))
+                                        .whitespace_nowrap()
                                         .text_color(rgb(0x09090b))
                                         .cursor_pointer()
                                         .hover(|h| h.bg(rgb(0xffffff)))
@@ -3046,6 +3515,383 @@ impl MonoasciiStudio {
         let entity = cx.entity().clone();
         match &self.overlay {
             Overlay::None => None,
+            Overlay::OpenMenu => {
+                let ent_bg = entity.clone();
+                let ent_img = entity.clone();
+                let ent_vid = entity.clone();
+                let ent_dir = entity.clone();
+                let open_item = |id: &'static str,
+                                 svg_path: &'static str,
+                                 label: &'static str,
+                                 hint: &'static str,
+                                 on_click: Box<dyn Fn(&mut Window, &mut App)>| {
+                    div()
+                        .id(id)
+                        .w_full()
+                        .px(rems(0.55))
+                        .py(rems(0.4))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(0.6))
+                        .text_size(rems(0.74))
+                        .text_color(rgb(0xe4e4e7))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(rgb(0x23232b)).text_color(rgb(0xffffff)))
+                        .on_mouse_down(MouseButton::Left, move |_ev, win, cx| {
+                            cx.stop_propagation();
+                            on_click(win, cx);
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.45))
+                                .child(icon(svg_path, 0.78, rgb(0xb4b4be)))
+                                .child(label),
+                        )
+                        .when(!hint.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(rems(0.64))
+                                    .font_family("monospace")
+                                    .text_color(rgb(0x71717a))
+                                    .child(hint),
+                            )
+                        })
+                };
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000001))
+                        .on_mouse_down(MouseButton::Left, move |_ev, _win, cx| {
+                            cx.stop_propagation();
+                            ent_bg.update(cx, |s, cx| {
+                                s.close_overlay_and_inputs();
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .pt(rems(2.65))
+                                .pl(rems(2.75))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(rems(14.5))
+                                        .p(rems(0.3))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(0x141416))
+                                        .border_1()
+                                        .border_color(rgb(0x3f3f46))
+                                        .shadow_lg()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .on_mouse_down(MouseButton::Left, |_ev, _win, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(open_item(
+                                            "open-menu-image",
+                                            "icons/image.svg",
+                                            "Open Image...",
+                                            "",
+                                            Box::new(move |_win, cx| {
+                                                ent_img.update(cx, |s, cx| {
+                                                    s.close_overlay_and_inputs();
+                                                    s.open_image_dialog(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ))
+                                        .child(open_item(
+                                            "open-menu-video",
+                                            "icons/film.svg",
+                                            "Open Video...",
+                                            "",
+                                            Box::new(move |_win, cx| {
+                                                ent_vid.update(cx, |s, cx| {
+                                                    s.close_overlay_and_inputs();
+                                                    s.open_video_dialog(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ))
+                                        .child(div().h(px(1.0)).w_full().bg(rgb(0x27272a)).my(px(2.0)))
+                                        .child(open_item(
+                                            "open-menu-folder",
+                                            "icons/folder.svg",
+                                            "Open Folder...",
+                                            "Ctrl+Shift+O",
+                                            Box::new(move |_win, cx| {
+                                                ent_dir.update(cx, |s, cx| {
+                                                    s.close_overlay_and_inputs();
+                                                    s.open_folder_dialog(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Overlay::FolderBrowser => {
+                let query = self.folder_search.text.clone();
+                let filtered: Vec<(usize, String, PathBuf, MediaKind)> = self
+                    .folder
+                    .filtered(&query)
+                    .into_iter()
+                    .map(|(i, e)| (i, e.name.clone(), e.path.clone(), e.kind))
+                    .collect();
+                let dir_label = format!("{} ({})", self.folder.dir_name(), self.folder.len());
+                let cur_idx = self.folder.current;
+                let hi = self.folder_highlight;
+                let ent_bg = entity.clone();
+                let ent_search = entity.clone();
+                let ent_clear = entity.clone();
+
+                let mut list = div()
+                    .id("folder-browser-list")
+                    .max_h(rems(18.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+
+                if filtered.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(rems(0.55))
+                            .py(rems(0.6))
+                            .text_size(rems(0.72))
+                            .text_color(rgb(0x71717a))
+                            .child("No matching files"),
+                    );
+                } else {
+                    for (row_i, (real_idx, name, path, kind)) in filtered.into_iter().enumerate() {
+                        let is_active = real_idx == cur_idx;
+                        let is_hi = row_i == hi;
+                        let thumb_img = match self.thumb_cache.get(&path) {
+                            Some(ThumbState::Ready(ri)) => Some(Arc::clone(ri)),
+                            _ => None,
+                        };
+                        let has_thumb = thumb_img.is_some();
+                        let ent_row = entity.clone();
+                        list = list.child(
+                            div()
+                                .id(("folder-item", real_idx))
+                                .w_full()
+                                .px(rems(0.45))
+                                .py(rems(0.28))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.5))
+                                .bg(if is_hi {
+                                    rgb(0x27272f)
+                                } else if is_active {
+                                    rgb(0x1d1d24)
+                                } else {
+                                    rgb(0x141416)
+                                })
+                                .hover(|h| h.bg(rgb(0x23232b)))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    let p = path.clone();
+                                    ent_row.update(cx, |s, cx| {
+                                        s.folder.current = real_idx;
+                                        s.close_overlay_and_inputs();
+                                        s.open_media_file_only(p, cx);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w(rems(3.2))
+                                        .h(rems(1.8))
+                                        .flex_shrink_0()
+                                        .rounded(px(3.0))
+                                        .overflow_hidden()
+                                        .bg(rgb(0x18181b))
+                                        .border_1()
+                                        .border_color(if is_active {
+                                            rgb(0x52525b)
+                                        } else {
+                                            rgb(0x27272a)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when_some(thumb_img, |box_el, ri| {
+                                            box_el
+                                                .child(
+                                                    img(ri)
+                                                        .w_full()
+                                                        .h_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                                .when(kind == MediaKind::Video, |v| {
+                                                    v.child(
+                                                        div()
+                                                            .absolute()
+                                                            .right(px(2.0))
+                                                            .bottom(px(2.0))
+                                                            .p(px(2.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(rgba(0x09090bcc))
+                                                            .child(icon(
+                                                                "icons/film.svg",
+                                                                0.52,
+                                                                rgb(0xf4f4f5),
+                                                            )),
+                                                    )
+                                                })
+                                        })
+                                        .when(
+                                            !has_thumb,
+                                            |box_el| {
+                                                box_el.child(icon(
+                                                    if kind == MediaKind::Video {
+                                                        "icons/film.svg"
+                                                    } else {
+                                                        "icons/image.svg"
+                                                    },
+                                                    0.78,
+                                                    rgb(0x71717a),
+                                                ))
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(rems(0.73))
+                                        .text_color(if is_active || is_hi {
+                                            rgb(0xf4f4f5)
+                                        } else {
+                                            rgb(0xd4d4d8)
+                                        })
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .when(is_active, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(5.0))
+                                            .h(px(5.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(rgb(0xf4f4f5)),
+                                    )
+                                }),
+                        );
+                    }
+                }
+
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000001))
+                        .on_mouse_down(MouseButton::Left, move |_ev, _win, cx| {
+                            cx.stop_propagation();
+                            ent_bg.update(cx, |s, cx| {
+                                s.close_overlay_and_inputs();
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .pt(rems(2.65))
+                                .pl(rems(10.0))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(rems(22.5))
+                                        .p(rems(0.45))
+                                        .rounded(px(7.0))
+                                        .bg(rgb(0x141416))
+                                        .border_1()
+                                        .border_color(rgb(0x3f3f46))
+                                        .shadow_lg()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(rems(0.4))
+                                        .on_mouse_down(MouseButton::Left, |_ev, _win, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(rems(0.35))
+                                                .px(rems(0.15))
+                                                .text_size(rems(0.70))
+                                                .text_color(rgb(0xa1a1aa))
+                                                .child(icon("icons/folder.svg", 0.72, rgb(0x8e8e98)))
+                                                .child(div().truncate().child(dir_label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .child(render_text_input(
+                                                    &self.folder_search,
+                                                    TextInputProps {
+                                                        placeholder: "Filter files...".into(),
+                                                        focused: self.focused_input == FocusedInput::FolderSearch,
+                                                        compact: true,
+                                                        mono: false,
+                                                        align_end: false,
+                                                        leading_icon: Some("icons/search.svg"),
+                                                    },
+                                                    move |_ev, _win, cx| {
+                                                        ent_search.update(cx, |s, cx| {
+                                                            s.focused_input = FocusedInput::FolderSearch;
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ))
+                                                .when(!query.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id("folder-search-clear")
+                                                            .absolute()
+                                                            .right(rems(0.28))
+                                                            .top(rems(0.22))
+                                                            .p(px(2.0))
+                                                            .rounded(px(3.0))
+                                                            .cursor_pointer()
+                                                            .hover(|h| h.bg(rgb(0x27272f)))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_ev, _win, cx| {
+                                                                    cx.stop_propagation();
+                                                                    ent_clear.update(cx, |s, cx| {
+                                                                        s.folder_search.clear();
+                                                                        s.folder_highlight = 0;
+                                                                        s.focused_input = FocusedInput::FolderSearch;
+                                                                        cx.notify();
+                                                                    });
+                                                                },
+                                                            )
+                                                            .child(icon("icons/x.svg", 0.68, rgb(0x8e8e98))),
+                                                    )
+                                                }),
+                                        )
+                                        .child(list),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
             // Overflow menu anchored cleanly beneath the `⋯` button in the PRESETS header
             Overlay::PresetsMenu => {
                 let has_custom = !self.store.custom_presets.is_empty();
@@ -4426,7 +5272,13 @@ mod tests {
         assert_eq!(resolve_bare_key_action("space", false, false, false), BareKeyAction::None);
         assert_eq!(resolve_bare_key_action("space", true, false, false), BareKeyAction::TogglePlay);
         assert_eq!(resolve_bare_key_action("space", true, true, false), BareKeyAction::None);
-        assert_eq!(resolve_bare_key_action(",", true, false, false), BareKeyAction::None);
-        assert_eq!(resolve_bare_key_action(".", true, false, false), BareKeyAction::None);
+
+        // Bare [ and ] navigate folder files; Ctrl+[ / Ctrl+] stay sidebar toggles
+        assert_eq!(resolve_bare_key_action("[", false, false, false), BareKeyAction::PrevFile);
+        assert_eq!(resolve_bare_key_action("]", true, false, false), BareKeyAction::NextFile);
+        assert_eq!(resolve_bare_key_action("[", false, false, true), BareKeyAction::None);
+        assert_eq!(resolve_bare_key_action("]", false, false, true), BareKeyAction::None);
+        assert_eq!(resolve_bare_key_action("[", false, true, false), BareKeyAction::None);
+        assert_eq!(resolve_bare_key_action("]", false, true, false), BareKeyAction::None);
     }
 }

@@ -102,77 +102,179 @@ pub struct FontOption {
     pub path: Option<String>,
 }
 
-/// Enumerate installed monospace fonts once at startup via `fc-list :mono`.
-pub fn enumerate_mono_fonts() -> Vec<FontOption> {
-    let mut fonts = vec![FontOption {
-        label: "Default (Mono Regular)".to_string(),
-        path: None,
-    }];
-    let Ok(output) = Command::new("fc-list")
-        .args([":spacing=100", "file", "family", "style"])
-        .output()
-    else {
-        return fonts;
-    };
-    if !output.status.success() {
-        return fonts;
+fn scan_font_dir_recursive(dir: &Path, depth: usize, seen: &mut std::collections::BTreeSet<String>, out: &mut Vec<(String, String)>) {
+    if depth == 0 {
+        return;
     }
-
-    let mut seen = std::collections::BTreeSet::new();
-    let mut entries: Vec<(String, String)> = Vec::new();
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let mut parts = line.splitn(2, ':');
-        let Some(path) = parts.next().map(str::trim) else {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_font_dir_recursive(&p, depth - 1, seen, out);
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let rest = parts.next().unwrap_or("").trim();
-        let lower = path.to_ascii_lowercase();
+        let lower = fname.to_ascii_lowercase();
         if !(lower.ends_with(".ttf") || lower.ends_with(".otf")) {
             continue;
         }
-        if lower.contains("emoji") || lower.contains("signwriting") || lower.contains("italic") || lower.contains("oblique") {
+        if lower.contains("emoji")
+            || lower.contains("italic")
+            || lower.contains("oblique")
+            || lower.contains("signwriting")
+        {
             continue;
         }
-        if !seen.insert(path.to_string()) {
+        let is_mono = lower.contains("mono")
+            || lower.contains("consol")
+            || lower.contains("courier")
+            || lower.contains("menlo")
+            || lower.contains("monaco")
+            || lower.contains("iosevka")
+            || lower.contains("fira")
+            || lower.contains("cascadia")
+            || lower.contains("hack")
+            || lower.contains("inconsolata")
+            || lower.contains("sourcecode");
+        if !is_mono {
             continue;
         }
-        let family = rest
-            .split(":style=")
-            .next()
-            .unwrap_or("")
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let style = rest
-            .split(":style=")
-            .nth(1)
-            .unwrap_or("")
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let label = if family.is_empty() {
-            Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(path)
-                .to_string()
-        } else if style.is_empty() || style == "Regular" {
-            family.to_string()
-        } else {
-            format!("{family} {style}")
-        };
-        entries.push((label, path.to_string()));
+        let path_str = p.to_string_lossy().into_owned();
+        if !seen.insert(path_str.clone()) {
+            continue;
+        }
+        let label = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fname)
+            .replace(['-', '_'], " ");
+        out.push((label, path_str));
     }
+}
 
-    // Put JetBrains Mono weights near the top for quick editorial tuning.
+pub fn scan_mono_fonts_in_dirs(dirs: &[PathBuf]) -> Vec<(String, String)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for dir in dirs {
+        scan_font_dir_recursive(dir, 4, &mut seen, &mut entries);
+    }
     entries.sort_by(|a, b| {
         let aj = a.0.to_ascii_lowercase().contains("jetbrains");
         let bj = b.0.to_ascii_lowercase().contains("jetbrains");
         bj.cmp(&aj).then_with(|| a.0.cmp(&b.0))
     });
+    entries
+}
+
+fn platform_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(win) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(win).join("Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library").join("Fonts"));
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            dirs.push(h.join(".local").join("share").join("fonts"));
+            dirs.push(h.join(".fonts"));
+        }
+    }
+    dirs
+}
+
+/// Enumerate installed monospace fonts via `fc-list` (primary on Unix) with a
+/// cross-platform filesystem fallback scanner for Linux, macOS, and Windows.
+pub fn enumerate_mono_fonts() -> Vec<FontOption> {
+    let mut fonts = vec![FontOption {
+        label: "Default (Mono Regular)".to_string(),
+        path: None,
+    }];
+    let mut entries: Vec<(String, String)> = Vec::new();
+
+    if let Ok(output) = Command::new("fc-list")
+        .args([":spacing=100", "file", "family", "style"])
+        .output()
+        && output.status.success()
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let mut parts = line.splitn(2, ':');
+            let Some(path) = parts.next().map(str::trim) else {
+                continue;
+            };
+            let rest = parts.next().unwrap_or("").trim();
+            let lower = path.to_ascii_lowercase();
+            if !(lower.ends_with(".ttf") || lower.ends_with(".otf")) {
+                continue;
+            }
+            if lower.contains("emoji") || lower.contains("signwriting") || lower.contains("italic") || lower.contains("oblique") {
+                continue;
+            }
+            if !seen.insert(path.to_string()) {
+                continue;
+            }
+            let family = rest
+                .split(":style=")
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let style = rest
+                .split(":style=")
+                .nth(1)
+                .unwrap_or("")
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let label = if family.is_empty() {
+                Path::new(path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path)
+                    .to_string()
+            } else if style.is_empty() || style == "Regular" {
+                family.to_string()
+            } else {
+                format!("{family} {style}")
+            };
+            entries.push((label, path.to_string()));
+        }
+    }
+
+    if entries.is_empty() {
+        entries = scan_mono_fonts_in_dirs(&platform_font_dirs());
+    } else {
+        // Put JetBrains Mono weights near the top for quick editorial tuning.
+        entries.sort_by(|a, b| {
+            let aj = a.0.to_ascii_lowercase().contains("jetbrains");
+            let bj = b.0.to_ascii_lowercase().contains("jetbrains");
+            bj.cmp(&aj).then_with(|| a.0.cmp(&b.0))
+        });
+    }
     for (label, path) in entries {
         fonts.push(FontOption {
             label,
@@ -657,5 +759,28 @@ mod tests {
         p.font_size = 8;
         let cfg = p.to_ma_config(1920, 1080, true);
         assert_eq!((cfg.width, cfg.height, cfg.font_size), (960, 540, 4));
+    }
+
+    #[test]
+    fn fallback_font_scanner_finds_mono_and_skips_italic_emoji() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("monoascii_fonts_{nanos}"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in [
+            "sub/JetBrainsMono-Regular.ttf",
+            "sub/FiraCode-Bold.otf",
+            "sub/JetBrainsMono-Italic.ttf",
+            "NotoColorEmoji.ttf",
+            "Arial.ttf",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found = scan_mono_fonts_in_dirs(&[dir.clone()]);
+        let labels: Vec<&str> = found.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, vec!["JetBrainsMono Regular", "FiraCode Bold"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

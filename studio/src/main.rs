@@ -2,6 +2,7 @@ mod app;
 mod assets;
 mod export;
 mod ffi;
+mod folder;
 mod presets;
 mod state;
 mod ui;

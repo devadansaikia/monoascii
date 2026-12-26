@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef __AVX2__
+#if MA_HAS_RUNTIME_AVX2 || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -333,9 +333,46 @@ typedef struct {
     int nbx;
 } DirtyDetectCtx;
 
-static inline uint16_t blk_row_diff_mask(const uint8_t *a, const uint8_t *b, int len, int thr, uint32_t *sad_acc) {
+#if MA_HAS_RUNTIME_AVX2
+static MA_TARGET_AVX2 uint16_t blk_row_diff_mask_avx2(const uint8_t *a, const uint8_t *b, int len, int thr, uint32_t *sad_acc) {
+    if (len == 16) {
+        __m128i va = _mm_loadu_si128((const __m128i *)a);
+        __m128i vb = _mm_loadu_si128((const __m128i *)b);
+        __m128i diff = _mm_max_epu8(_mm_subs_epu8(va, vb), _mm_subs_epu8(vb, va));
+        __m128i z = _mm_setzero_si128();
+        __m128i sad = _mm_sad_epu8(diff, z);
+        *sad_acc += (uint32_t)_mm_cvtsi128_si32(sad) + (uint32_t)_mm_extract_epi32(sad, 2);
+        __m128i gt = _mm_subs_epu8(diff, _mm_set1_epi8((char)thr));
+        return (uint16_t)((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(gt, z)) ^ 0xFFFFu);
+    } else if (len == 8) {
+        __m128i va = _mm_loadl_epi64((const __m128i *)a);
+        __m128i vb = _mm_loadl_epi64((const __m128i *)b);
+        __m128i diff = _mm_max_epu8(_mm_subs_epu8(va, vb), _mm_subs_epu8(vb, va));
+        __m128i z = _mm_setzero_si128();
+        __m128i sad = _mm_sad_epu8(diff, z);
+        *sad_acc += (uint32_t)_mm_cvtsi128_si32(sad);
+        __m128i gt = _mm_subs_epu8(diff, _mm_set1_epi8((char)thr));
+        return (uint16_t)(((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(gt, z)) & 0xFFu) ^ 0xFFu);
+    }
     uint16_t mask = 0;
-#ifdef __AVX2__
+    uint32_t s = 0;
+    for (int i = 0; i < len; i++) {
+        int d = (int)a[i] - (int)b[i];
+        int ad = (d < 0) ? -d : d;
+        s += (uint32_t)ad;
+        if (ad > thr) mask |= (uint16_t)(1u << i);
+    }
+    *sad_acc += s;
+    return mask;
+}
+#endif
+
+static inline uint16_t blk_row_diff_mask(const uint8_t *a, const uint8_t *b, int len, int thr, uint32_t *sad_acc) {
+#if MA_HAS_RUNTIME_AVX2
+    if ((len == 16 || len == 8) && ma_cpu_avx2_fma()) {
+        return blk_row_diff_mask_avx2(a, b, len, thr, sad_acc);
+    }
+#elif defined(__AVX2__)
     if (len == 16) {
         __m128i va = _mm_loadu_si128((const __m128i *)a);
         __m128i vb = _mm_loadu_si128((const __m128i *)b);
@@ -356,6 +393,7 @@ static inline uint16_t blk_row_diff_mask(const uint8_t *a, const uint8_t *b, int
         return (uint16_t)(((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(gt, z)) & 0xFFu) ^ 0xFFu);
     }
 #endif
+    uint16_t mask = 0;
     uint32_t s = 0;
     for (int i = 0; i < len; i++) {
         int d = (int)a[i] - (int)b[i];
@@ -1293,6 +1331,62 @@ static void clahe_tile_worker(void *arg, int t0, int t1, int tid) {
     }
 }
 
+#if MA_HAS_RUNTIME_AVX2
+static MA_TARGET_AVX2 int clahe_interp_seg_span_avx2(
+    const float * restrict lrow, float * restrict orow,
+    const float * restrict row_cdf, const float * restrict wx, const float * restrict tlut,
+    int tx0, int tx1, float rg0, float drg, float str,
+    bool ds, float lo, float invs, float sb, bool dt, int sx, int ex) {
+    const int BINS = 128;
+    int x = sx;
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    const __m256 v_006 = _mm256_set1_ps(0.06f);
+    const __m256 v_inv018 = _mm256_set1_ps(1.0f / 0.18f);
+    const __m256 v_145 = _mm256_set1_ps(1.45f);
+    const __m256 v_005 = _mm256_set1_ps(0.05f);
+    const __m256 v_127 = _mm256_set1_ps((float)(BINS - 1));
+    const __m256 v_1023 = _mm256_set1_ps(1023.0f);
+    const __m256 v_lo = _mm256_set1_ps(lo);
+    const __m256 v_invs = _mm256_set1_ps(invs);
+    const __m256 v_sb = _mm256_set1_ps(sb);
+    const __m256 v_str = _mm256_set1_ps(str);
+    const __m256 v_rg0 = _mm256_set1_ps(rg0);
+    const __m256 v_drg = _mm256_set1_ps(drg);
+
+    for (; x + 8 <= ex; x += 8) {
+        __m256 v = _mm256_loadu_ps(lrow + x);
+        if (ds) {
+            __m256 vs = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(v, v_lo), v_invs), v_zero), v_one);
+            v = _mm256_fmadd_ps(v_sb, _mm256_sub_ps(vs, v), v);
+        }
+        __m256 m_gt = _mm256_cmp_ps(v, v_006, _CMP_GT_OQ);
+        if (_mm256_movemask_ps(m_gt) != 0) {
+            __m256 vc = _mm256_max_ps(_mm256_min_ps(v, v_one), v_zero);
+            __m256i bin = _mm256_cvtps_epi32(_mm256_mul_ps(vc, v_127));
+            __m256i idx8 = _mm256_slli_epi32(bin, 3);
+            __m256 c0 = _mm256_i32gather_ps(row_cdf + tx0, idx8, 4);
+            __m256 c1 = _mm256_i32gather_ps(row_cdf + tx1, idx8, 4);
+            __m256 wxf = _mm256_loadu_ps(wx + x);
+            __m256 eq = _mm256_fmadd_ps(wxf, _mm256_sub_ps(c1, c0), c0);
+            __m256 lg = _mm256_fmadd_ps(wxf, v_drg, v_rg0);
+            __m256 dg = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(v, v_006), v_inv018), v_zero), v_one);
+            __m256 max_eq = _mm256_fmadd_ps(v, v_145, v_005);
+            eq = _mm256_min_ps(eq, max_eq);
+            __m256 veq = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(_mm256_mul_ps(v_str, _mm256_mul_ps(lg, dg)), _mm256_sub_ps(eq, v), v), v_zero), v_one);
+            v = _mm256_blendv_ps(v, veq, m_gt);
+        }
+        if (dt) {
+            __m256 vc = _mm256_max_ps(_mm256_min_ps(v, v_one), v_zero);
+            __m256i ti = _mm256_cvtps_epi32(_mm256_mul_ps(vc, v_1023));
+            v = _mm256_i32gather_ps(tlut, ti, 4);
+        }
+        _mm256_storeu_ps(orow + x, v);
+    }
+    return x;
+}
+#endif
+
 static void clahe_interp_seg_span(
     const float * restrict lrow, const float * restrict arow, float * restrict orow,
     const float * restrict row_cdf, const float * restrict wx, const float * restrict tlut,
@@ -1300,7 +1394,13 @@ static void clahe_interp_seg_span(
     bool ds, float lo, float invs, float sb, bool dt, bool fb, int sx, int ex) {
     const int TX = 8, BINS = 128;
     int x = sx;
-#ifdef __AVX2__
+#if MA_HAS_RUNTIME_AVX2
+    if (fb && ma_cpu_avx2_fma()) {
+        x = clahe_interp_seg_span_avx2(lrow, orow, row_cdf, wx, tlut,
+                                       tx0, tx1, rg0, drg, str,
+                                       ds, lo, invs, sb, dt, sx, ex);
+    }
+#elif defined(__AVX2__)
     if (fb) {
         const __m256 v_zero = _mm256_setzero_ps();
         const __m256 v_one = _mm256_set1_ps(1.0f);
