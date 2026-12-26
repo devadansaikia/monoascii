@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use gpui::RenderImage;
 
 use crate::export::{exe_name, hide_console_window};
-use crate::ffi;
+use crate::gpu::RenderBackend;
 use crate::state::{StudioParams, playback_dims_and_font};
 use crate::worker::{SourceImage, bgra_to_render_image, rgba_to_render_image};
 
@@ -429,6 +429,7 @@ pub struct PlaybackFrame {
     pub out_h: u32,
     pub render_ms: f64,
     pub is_preview: bool,
+    pub used_gpu: bool,
 }
 
 /// Smooth looped WYSIWYG player using a persistent `MaSession` + fused BGRA output.
@@ -516,7 +517,7 @@ impl VideoPlayer {
                     .map(|n| n.get())
                     .unwrap_or(4);
                 let sess_threads = playback_session_threads(cpus);
-                let mut session = ffi::Session::new(sess_threads).ok();
+                let mut backend = RenderBackend::new(sess_threads).ok();
                 let fps = playback_fps(info.fps);
                 let frame_interval = Duration::from_secs_f64(1.0 / fps);
                 let mut cur_t = if info.duration_secs > 0.0 {
@@ -625,11 +626,11 @@ impl VideoPlayer {
                             None
                         };
 
-                        if session.is_none() {
-                            session = ffi::Session::new(sess_threads).ok();
+                        if backend.is_none() {
+                            backend = RenderBackend::new(sess_threads).ok();
                         }
-                        if let Some(sess) = session.as_mut()
-                            && let Ok(rendered) = sess.render_bgra(
+                        if let Some(be) = backend.as_mut()
+                            && let Ok(rendered) = be.render_bgra(
                                 &rgba,
                                 dw,
                                 dh,
@@ -647,12 +648,13 @@ impl VideoPlayer {
                                 rendered: ri,
                                 source_preview,
                                 timestamp_secs: cur_t,
-                                cols: rendered.stats.cols,
-                                rows: rendered.stats.rows,
+                                cols: rendered.cols,
+                                rows: rendered.rows,
                                 out_w: tw,
                                 out_h: th,
-                                render_ms: rendered.stats.total_ms,
+                                render_ms: rendered.total_ms,
                                 is_preview: is_scaled,
+                                used_gpu: rendered.used_gpu,
                             });
                             let _ = wake_tx.try_send(());
                         }

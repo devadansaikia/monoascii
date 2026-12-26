@@ -330,6 +330,7 @@ pub struct MonoasciiStudio {
     out_h: u32,
     render_ms: f64,
     is_preview: bool,
+    used_gpu: bool,
     status_msg: Option<String>,
     copied_flash: bool,
     saved_flash: bool,
@@ -428,6 +429,7 @@ impl MonoasciiStudio {
                             studio.out_h = out.out_h;
                             studio.render_ms = out.render_ms;
                             studio.is_preview = out.is_preview;
+                            studio.used_gpu = out.used_gpu;
                         }
                         Err(err) => studio.set_status(format!("Render error: {err}"), cx),
                     }
@@ -513,6 +515,7 @@ impl MonoasciiStudio {
                     studio.out_h = frame.out_h;
                     studio.render_ms = frame.render_ms;
                     studio.is_preview = frame.is_preview;
+                    studio.used_gpu = frame.used_gpu;
                     cx.notify();
                 });
                 if ok.is_err() {
@@ -593,6 +596,7 @@ impl MonoasciiStudio {
             out_h: 1080,
             render_ms: 0.0,
             is_preview: false,
+            used_gpu: false,
             status_msg: None,
             copied_flash: false,
             saved_flash: false,
@@ -2241,7 +2245,7 @@ impl MonoasciiStudio {
             .unwrap_or("No media loaded")
             .to_string();
 
-        let telemetry = if let Some(ref info) = self.video_info {
+        let mut telemetry = if let Some(ref info) = self.video_info {
             let fps_s = if (info.fps - info.fps.round()).abs() < 0.05 {
                 format!("{:.0}fps", info.fps)
             } else {
@@ -2269,6 +2273,9 @@ impl MonoasciiStudio {
         } else {
             String::new()
         };
+        if self.used_gpu && !telemetry.is_empty() {
+            telemetry.push_str("  ·  GPU");
+        }
 
         let comparing = self.compare_toggle || self.compare_held;
 

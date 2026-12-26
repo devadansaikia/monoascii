@@ -2804,6 +2804,7 @@ struct MaSession {
     MaWorkerPool *pool;
     /* Cached atlas */
     bool atlas_valid;
+    uint64_t atlas_gen;
     MaFontAtlas atlas;
     char atlas_font[512];
     int atlas_px_size;
@@ -2904,6 +2905,7 @@ static bool session_ensure_atlas(MaSession *s, const MaConfig *cfg, int out_w, M
     if (s->atlas_valid) ma_font_atlas_free(&s->atlas);
     s->atlas = next;
     s->atlas_valid = true;
+    s->atlas_gen++;
     s->atlas_px_size = px_size;
     s->atlas_line_height = cfg->line_height;
     s->atlas_charset = cfg->charset;
@@ -2915,8 +2917,8 @@ static bool session_ensure_atlas(MaSession *s, const MaConfig *cfg, int out_w, M
 static MaError session_render_inner(MaSession *s, const MaImage *src, const MaConfig *cfg,
                                     bool out_bgra, bool fast_match,
                                     const uint8_t **out_ptr, int *out_w_p, int *out_h_p,
-                                    MaStats *stats) {
-    if (!s || !src || !src->rgba || src->width <= 0 || src->height <= 0 || !cfg || !out_ptr) {
+                                    MaStats *stats, MaPreparedFrame *prep_out) {
+    if (!s || !src || !src->rgba || src->width <= 0 || src->height <= 0 || !cfg || (!out_ptr && !prep_out)) {
         return MA_ERR_ARG;
     }
     if (stats) memset(stats, 0, sizeof(*stats));
@@ -3133,6 +3135,31 @@ static MaError session_render_inner(MaSession *s, const MaImage *src, const MaCo
     }
     double t3 = ma_now_ms();
 
+    if (prep_out) {
+        memset(prep_out, 0, sizeof(*prep_out));
+        prep_out->cols = cols;
+        prep_out->rows = rows;
+        prep_out->cell_w = s->atlas.cell_w;
+        prep_out->cell_h = s->atlas.cell_h;
+        prep_out->pad_x = pad_x;
+        prep_out->pad_y = pad_y;
+        prep_out->out_w = out_w;
+        prep_out->out_h = out_h;
+        prep_out->grid_w = grid_w;
+        prep_out->grid_h = grid_h;
+        prep_out->resolved_mode = rmode;
+        prep_out->light_theme = wf.light_theme;
+        prep_out->atlas_gen = s->atlas_gen;
+        prep_out->glyph_count = s->atlas.count;
+        prep_out->glyphs = s->atlas.glyphs;
+        prep_out->cells = s->cells;
+        prep_out->px_rgb = px_rgb;
+        prep_out->px_rgba = px_rgba;
+        prep_out->prep_ms = t2 - t1;
+        prep_out->match_ms = t3 - t2;
+        return MA_OK;
+    }
+
     MaGrid grid = {
         .cols = cols, .rows = rows, .cell_w = s->atlas.cell_w, .cell_h = s->atlas.cell_h,
         .pad_x = pad_x, .pad_y = pad_y, .out_w = out_w, .out_h = out_h,
@@ -3169,13 +3196,19 @@ static MaError session_render_inner(MaSession *s, const MaImage *src, const MaCo
 MaError ma_session_render(MaSession *sess, const MaImage *src, const MaConfig *cfg,
                           bool out_bgra, const uint8_t **out_ptr,
                           int *out_w, int *out_h, MaStats *stats) {
-    return session_render_inner(sess, src, cfg, out_bgra, false, out_ptr, out_w, out_h, stats);
+    return session_render_inner(sess, src, cfg, out_bgra, false, out_ptr, out_w, out_h, stats, NULL);
 }
 
 MaError ma_session_render_fast(MaSession *sess, const MaImage *src, const MaConfig *cfg,
                                bool out_bgra, const uint8_t **out_ptr,
                                int *out_w, int *out_h, MaStats *stats) {
-    return session_render_inner(sess, src, cfg, out_bgra, true, out_ptr, out_w, out_h, stats);
+    return session_render_inner(sess, src, cfg, out_bgra, true, out_ptr, out_w, out_h, stats, NULL);
+}
+
+MaError ma_session_prepare_grid(MaSession *sess, const MaImage *src, const MaConfig *cfg,
+                                bool fast_match, MaPreparedFrame *out) {
+    if (!out) return MA_ERR_ARG;
+    return session_render_inner(sess, src, cfg, false, fast_match, NULL, NULL, NULL, NULL, out);
 }
 
 MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,

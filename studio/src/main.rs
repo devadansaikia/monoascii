@@ -3,6 +3,7 @@ mod assets;
 mod export;
 mod ffi;
 mod folder;
+mod gpu;
 mod presets;
 mod state;
 mod ui;

@@ -2926,14 +2926,17 @@ dependencies = [
 name = "monoascii-studio"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cc",
  "gpui",
  "gpui_platform",
  "image",
+ "pollster 1.0.3",
  "rfd",
  "serde",
  "serde_json",
  "smallvec",
+ "wgpu",
 ]
 
 [[package]]

@@ -169,6 +169,58 @@ pub struct MaStats {
 
 enum MaSession {}
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct MaGridCell {
+    pub glyph_idx: u16,
+    pub codepoint: u32,
+    pub intensity: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[repr(C)]
+pub struct MaGlyph {
+    pub codepoint: u32,
+    pub bitmap: *mut u8,
+    pub raw_density: f32,
+    pub density: f32,
+    pub pure_density: f32,
+    pub shape: [f32; 6],
+    pub shape12: [f32; 12],
+    pub shape_sh: [[f32; 12]; 3],
+    pub hog16: [f32; 16],
+    pub ux: f32,
+    pub uy: f32,
+    pub coherence: f32,
+    pub shading_safe: bool,
+}
+
+#[repr(C)]
+pub struct MaPreparedFrame {
+    pub cols: c_int,
+    pub rows: c_int,
+    pub cell_w: c_int,
+    pub cell_h: c_int,
+    pub pad_x: c_int,
+    pub pad_y: c_int,
+    pub out_w: c_int,
+    pub out_h: c_int,
+    pub grid_w: c_int,
+    pub grid_h: c_int,
+    pub resolved_mode: MaRenderMode,
+    pub light_theme: bool,
+    pub atlas_gen: u64,
+    pub glyph_count: c_int,
+    pub glyphs: *const MaGlyph,
+    pub cells: *const MaGridCell,
+    pub px_rgb: *const u8,
+    pub px_rgba: *const u8,
+    pub prep_ms: f64,
+    pub match_ms: f64,
+}
+
 unsafe extern "C" {
     fn ma_config_default(cfg: *mut MaConfig);
     fn ma_apply_preset(cfg: *mut MaConfig, preset_name: *const c_char) -> bool;
@@ -195,6 +247,13 @@ unsafe extern "C" {
         out_w: *mut c_int,
         out_h: *mut c_int,
         stats: *mut MaStats,
+    ) -> c_int;
+    fn ma_session_prepare_grid(
+        sess: *mut MaSession,
+        src: *const MaImage,
+        cfg: *const MaConfig,
+        fast_match: bool,
+        out: *mut MaPreparedFrame,
     ) -> c_int;
     fn ma_render_memory(
         src: *const MaImage,
@@ -352,6 +411,134 @@ impl Session {
             bgra,
             stats,
         })
+    }
+
+    /// Run CPU preprocess + cell matching and pass borrowed read-only slices to `f`
+    /// for GPU blit/bloom/BGRA compositing. Zero raw pointers escape this closure.
+    pub fn with_prepared_grid<R>(
+        &mut self,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        mut cfg: MaConfig,
+        font_override: Option<&str>,
+        fast: bool,
+        f: impl FnOnce(PreparedGridView<'_>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let expected = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "source dimensions overflow".to_string())?;
+        if src_rgba.len() != expected {
+            return Err("source RGBA buffer length mismatch".to_string());
+        }
+        let font_cstr = match font_override {
+            Some(s) if !s.is_empty() => {
+                Some(CString::new(s).map_err(|_| "invalid font path".to_string())?)
+            }
+            _ => None,
+        };
+        cfg.font_name = font_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+
+        let src = MaImage {
+            width: src_w as c_int,
+            height: src_h as c_int,
+            rgba: src_rgba.as_ptr() as *mut u8,
+        };
+        let mut pf = unsafe { std::mem::zeroed::<MaPreparedFrame>() };
+
+        let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rc = unsafe { ma_session_prepare_grid(self.ptr.as_ptr(), &src, &cfg, fast, &mut pf) };
+        if rc != MA_OK {
+            return Err(strerror(rc));
+        }
+
+        let ncells = (pf.cols as usize) * (pf.rows as usize);
+        let cells = unsafe { std::slice::from_raw_parts(pf.cells, ncells) };
+        let glyphs = unsafe { std::slice::from_raw_parts(pf.glyphs, pf.glyph_count as usize) };
+        let gpx = (pf.grid_w as usize) * (pf.grid_h as usize);
+        let px_rgba = if !pf.px_rgba.is_null() {
+            Some(unsafe { std::slice::from_raw_parts(pf.px_rgba, gpx * 4) })
+        } else {
+            None
+        };
+        let px_rgb = if !pf.px_rgb.is_null() {
+            Some(unsafe { std::slice::from_raw_parts(pf.px_rgb, gpx * 3) })
+        } else {
+            None
+        };
+
+        f(PreparedGridView {
+            cols: pf.cols as u32,
+            rows: pf.rows as u32,
+            cell_w: pf.cell_w as u32,
+            cell_h: pf.cell_h as u32,
+            pad_x: pf.pad_x,
+            pad_y: pf.pad_y,
+            out_w: pf.out_w as u32,
+            out_h: pf.out_h as u32,
+            grid_w: pf.grid_w as u32,
+            grid_h: pf.grid_h as u32,
+            light_theme: pf.light_theme,
+            atlas_gen: pf.atlas_gen,
+            cells,
+            glyphs,
+            px_rgb,
+            px_rgba,
+            prep_ms: pf.prep_ms,
+            match_ms: pf.match_ms,
+        })
+    }
+}
+
+pub struct PreparedGridView<'a> {
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    pub pad_x: i32,
+    pub pad_y: i32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub grid_w: u32,
+    pub grid_h: u32,
+    pub light_theme: bool,
+    pub atlas_gen: u64,
+    pub cells: &'a [MaGridCell],
+    pub glyphs: &'a [MaGlyph],
+    pub px_rgb: Option<&'a [u8]>,
+    pub px_rgba: Option<&'a [u8]>,
+    pub prep_ms: f64,
+    pub match_ms: f64,
+}
+
+impl<'a> PreparedGridView<'a> {
+    /// Pack all glyph alpha bitmaps into a 4-byte-aligned contiguous byte buffer for GPU upload.
+    pub fn pack_atlas_u8(&self) -> Vec<u8> {
+        let cell_px = (self.cell_w as usize) * (self.cell_h as usize);
+        let raw_len = self.glyphs.len() * cell_px;
+        let padded = (raw_len + 3) & !3;
+        let mut out = vec![0u8; padded.max(4)];
+        for (i, g) in self.glyphs.iter().enumerate() {
+            if !g.bitmap.is_null() {
+                let src = unsafe { std::slice::from_raw_parts(g.bitmap, cell_px) };
+                let dst = &mut out[i * cell_px..(i + 1) * cell_px];
+                dst.copy_from_slice(src);
+            }
+        }
+        out
+    }
+
+    /// Pack grid cells into compact 8-byte GPU records: `[glyph|(int<<16)|(r<<24), g|(b<<8)]`.
+    pub fn pack_cells_into(&self, dst: &mut Vec<[u32; 2]>) {
+        dst.clear();
+        dst.reserve(self.cells.len());
+        for c in self.cells {
+            let inten = if c.codepoint == b' ' as u32 { 0 } else { c.intensity };
+            let w0 = (c.glyph_idx as u32) | ((inten as u32) << 16) | ((c.r as u32) << 24);
+            let w1 = (c.g as u32) | ((c.b as u32) << 8);
+            dst.push([w0, w1]);
+        }
     }
 }
 

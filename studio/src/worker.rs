@@ -6,7 +6,7 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 
-use crate::ffi;
+use crate::gpu::RenderBackend;
 use crate::state::StudioParams;
 
 /// Cached decoded source image kept in memory across parameter edits.
@@ -80,6 +80,7 @@ pub struct RenderOutput {
     pub out_h: u32,
     pub render_ms: f64,
     pub is_preview: bool,
+    pub used_gpu: bool,
 }
 
 struct SharedSlot {
@@ -108,7 +109,7 @@ impl RenderWorker {
         thread::Builder::new()
             .name("monoascii-render".into())
             .spawn(move || {
-                let mut session = ffi::Session::new(0).ok();
+                let mut backend = RenderBackend::new(0).ok();
                 loop {
                     let job = {
                         let (lock, cv) = &*worker_slot;
@@ -126,11 +127,11 @@ impl RenderWorker {
                     let (target_w, target_h) =
                         job.params.output.dimensions(job.source.width, job.source.height);
                     let cfg = job.params.to_ma_config(target_w, target_h, job.preview);
-                    if session.is_none() {
-                        session = ffi::Session::new(0).ok();
+                    if backend.is_none() {
+                        backend = RenderBackend::new(0).ok();
                     }
-                    let res = match session.as_mut() {
-                        Some(sess) => sess.render_bgra(
+                    let res = match backend.as_mut() {
+                        Some(be) => be.render_bgra(
                             &job.source.rgba,
                             job.source.width,
                             job.source.height,
@@ -138,7 +139,7 @@ impl RenderWorker {
                             job.params.font_path.as_deref(),
                             job.preview,
                         ),
-                        None => Err("failed to create monoascii render session".to_string()),
+                        None => Err("failed to create monoascii render backend".to_string()),
                     };
                     let output = match res {
                         Ok(rendered) => {
@@ -150,12 +151,13 @@ impl RenderWorker {
                             RenderOutput {
                                 generation: job.generation,
                                 image: img,
-                                cols: rendered.stats.cols,
-                                rows: rendered.stats.rows,
+                                cols: rendered.cols,
+                                rows: rendered.rows,
                                 out_w: target_w,
                                 out_h: target_h,
-                                render_ms: rendered.stats.total_ms,
+                                render_ms: rendered.total_ms,
                                 is_preview: job.preview,
+                                used_gpu: rendered.used_gpu,
                             }
                         }
                         Err(err) => RenderOutput {
@@ -167,6 +169,7 @@ impl RenderWorker {
                             out_h: target_h,
                             render_ms: 0.0,
                             is_preview: job.preview,
+                            used_gpu: false,
                         },
                     };
                     if tx.send(output).is_err() {

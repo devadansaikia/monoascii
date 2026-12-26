@@ -300,6 +300,34 @@ MaError ma_session_render_fast(MaSession *sess, const MaImage *src, const MaConf
                                bool out_bgra, const uint8_t **out_ptr,
                                int *out_w, int *out_h, MaStats *stats);
 
+/* Read-only view of session-owned preprocessed & matched frame data for GPU blit/bloom.
+ * Pointers remain valid until the next session render/prepare/destroy call. */
+typedef struct {
+    int cols;
+    int rows;
+    int cell_w;
+    int cell_h;
+    int pad_x;
+    int pad_y;
+    int out_w;
+    int out_h;
+    int grid_w;
+    int grid_h;
+    MaRenderMode resolved_mode;
+    bool light_theme;
+    uint64_t atlas_gen;
+    int glyph_count;
+    const MaGlyph *glyphs;
+    const MaGridCell *cells;
+    const uint8_t *px_rgb;       /* Optional grid_w * grid_h * 3 (mask mode resampled) */
+    const uint8_t *px_rgba;      /* Optional grid_w * grid_h * 4 (mask mode 1:1 zero-copy) */
+    double prep_ms;
+    double match_ms;
+} MaPreparedFrame;
+
+MaError ma_session_prepare_grid(MaSession *sess, const MaImage *src, const MaConfig *cfg,
+                                bool fast_match, MaPreparedFrame *out);
+
 bool ma_is_video_path(const char *path);
 MaError ma_render_memory(const MaImage *src, const MaConfig *cfg,
                          MaImage *out, MaStats *stats);
