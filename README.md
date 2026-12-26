@@ -19,8 +19,8 @@ A very lightweight local C99 engine that turns any wallpaper into high-quality m
 ## Build & Install
 
 ```bash
-make
-make PORTABLE=1   # build without host -mavx2 -mfma auto-detection
+make              # portable build with runtime x86-64 AVX2+FMA dispatch
+make NATIVE=1     # optimize specifically for host CPU (-march=native)
 make install      # installs to ~/.local/bin/monoascii
 ```
 
@@ -63,6 +63,47 @@ monoascii --batch ~/Pictures/Wallpapers/Nature --outdir ~/Pictures/ASCII
 monoascii input.jpg wall.svg
 monoascii input.jpg --preview
 ```
+
+## monoascii-studio
+
+A native, dark-mode desktop studio built with standalone `gpui` and linked directly to the C99 `monoascii` engine (`MaSession`, fused direct BGRA output) for live-grading stills and looping video wallpapers with full CLI parity (`Copy CLI` emits exact reproducible `monoascii` flags).
+
+### Build & Run
+
+```bash
+make
+cd studio && cargo build --release
+./target/release/monoascii-studio [file-or-folder]
+```
+
+Or install both binaries to `~/.local/bin/`:
+
+```bash
+install -m 755 build/monoascii ~/.local/bin/monoascii
+install -m 755 studio/target/release/monoascii-studio ~/.local/bin/monoascii-studio
+```
+
+### Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+O` | Open image or video |
+| `Ctrl+Shift+O` | Open folder (indexes images & videos naturally) |
+| `[` / `]` | Previous / next file in active folder |
+| `Ctrl+[` / `Ctrl+]` | Toggle Left (Presets/Style) / Right (Color/Tone/Export) panel |
+| `Ctrl+\` | Toggle Zen Mode |
+| `Ctrl+K` | Focus preset search / open Quick Preset Palette |
+| `Ctrl+S` | Quick Save non-destructive copy to `<dir>/monoascii/` |
+| `Ctrl+Shift+S` | Export dialog (PNG / Video) |
+| `Space` | Play / pause video |
+| Hold `C` | Compare original source image / frame |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Scale UI up / down / reset to 100% |
+
+### Cross-Platform Notes
+
+- The default C99 build is portable across older x86-64 CPUs and ARM64 (no unconditional `-mavx2 -mfma` flags) and uses runtime CPUID AVX2+FMA dispatch on modern x86-64 hosts; pass `NATIVE=1` to `make` for `-march=native`.
+- `studio/build.rs` compiles the C engine directly via `cc` (no GNU `make` required for `cargo build`), using OS-native config paths (`~/.config`, `~/Library/Application Support`, `%APPDATA%`) and a recursive monospace font fallback scanner when `fc-list` is unavailable.
+- Video probing, playback, thumbnails, and export require `ffmpeg` and `ffprobe` on `PATH` (preview decoding caps at `fps=30` and `-threads 2` for lower CPU/thermal load).
 
 ## Testing
 
