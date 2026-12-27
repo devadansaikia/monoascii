@@ -14,7 +14,12 @@ else
 FC_CFLAGS :=
 FC_LIBS   :=
 endif
-CFLAGS   := -std=c99 -O3 -ftree-vectorize -fno-math-errno -ffp-contract=fast $(SIMD_FLAGS) -Wall -Wextra -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L $(FC_CFLAGS)
+UNAME_S  := $(shell uname -s)
+FEAT_DEF := -D_POSIX_C_SOURCE=200809L
+ifeq ($(UNAME_S),Darwin)
+FEAT_DEF += -D_DARWIN_C_SOURCE
+endif
+CFLAGS   := -std=c99 -O3 -ftree-vectorize -fno-math-errno -ffp-contract=fast $(SIMD_FLAGS) -Wall -Wextra -Werror -Wpedantic $(FEAT_DEF) $(FC_CFLAGS)
 INCLUDES := -Iinclude $(shell pkg-config --cflags freetype2 libpng libjpeg libwebp)
 LIBS     := $(shell pkg-config --libs freetype2 libpng libjpeg libwebp) $(FC_LIBS) -lz -lm -lpthread
 
@@ -45,14 +50,14 @@ $(BIN): $(OBJS) $(MAIN_OBJ)
 
 test: $(OBJS) tests/test_unit.c include/monoascii.h include/ma_internal.h
 	@mkdir -p build
-	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(FC_CFLAGS) $(INCLUDES) \
+	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror $(FEAT_DEF) $(FC_CFLAGS) $(INCLUDES) \
 		$(SRCS) tests/test_unit.c -o $(TEST_BIN) $(LIBS)
 	./$(TEST_BIN)
 
 asan: $(SRCS) tests/test_unit.c include/monoascii.h include/ma_internal.h
 	@mkdir -p build
 	$(CC) -std=c99 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
-		-Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(FC_CFLAGS) $(INCLUDES) \
+		-Wall -Wextra -Werror $(FEAT_DEF) $(FC_CFLAGS) $(INCLUDES) \
 		$(SRCS) tests/test_unit.c -o build/test_asan $(LIBS)
 	LSAN_OPTIONS="suppressions=tests/lsan.supp$${LSAN_OPTIONS:+:$$LSAN_OPTIONS}" ./build/test_asan
 

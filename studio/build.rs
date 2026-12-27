@@ -49,6 +49,9 @@ fn main() {
         if target_os != "windows" {
             build.define("_POSIX_C_SOURCE", Some("200809L"));
         }
+        if target_os == "macos" {
+            build.define("_DARWIN_C_SOURCE", None);
+        }
     }
 
     // Fontconfig is only required on Linux; macOS and Windows use direct OS font dir scans.

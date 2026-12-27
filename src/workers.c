@@ -1,3 +1,7 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "ma_internal.h"
 
 #include <stdlib.h>
@@ -97,9 +101,11 @@ static int detect_cpu_count(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return (si.dwNumberOfProcessors > 0) ? (int)si.dwNumberOfProcessors : 4;
-#else
+#elif defined(_SC_NPROCESSORS_ONLN)
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     return (cpus > 0) ? (int)cpus : 4;
+#else
+    return 4;
 #endif
 }
 
