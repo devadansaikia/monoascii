@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="assets/icon.svg" width="96" height="96" alt="MonoASCII icon" />
+</p>
 <h1 align="center">MonoASCII</h1>
 
 <p align="center">

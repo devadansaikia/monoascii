@@ -2764,7 +2764,7 @@ impl MonoasciiStudio {
                                 div()
                                     .text_size(rems(0.95))
                                     .text_color(rgb(0xe4e4e7))
-                                    .child("monoascii studio"),
+                                    .child("MonoASCII Studio"),
                             )
                             .child(
                                 div()

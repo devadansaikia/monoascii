@@ -10,7 +10,7 @@ jobs:
     name: Linux (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install system dependencies
         run: |
@@ -49,7 +49,7 @@ jobs:
     name: macOS (macos-latest ARM64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Homebrew dependencies
         run: brew install freetype fontconfig libpng jpeg-turbo webp pkg-config ffmpeg
@@ -79,7 +79,7 @@ jobs:
     name: Windows (windows-latest MSVC)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install pkgconf and native C dependencies via vcpkg
         shell: pwsh
@@ -99,7 +99,40 @@ jobs:
           workspaces: studio
 
       - name: Set up MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio with VC x64 tools not found"
+          }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $beforePath = ($env:PATH -split ';') | Where-Object { $_ }
+          $dump = cmd.exe /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 -no_logo >nul && set"
+          if ($LASTEXITCODE -ne 0) {
+            throw "VsDevCmd.bat failed with exit code $LASTEXITCODE"
+          }
+          foreach ($line in $dump) {
+            $eq = $line.IndexOf('=')
+            if ($eq -le 0) { continue }
+            $k = $line.Substring(0, $eq)
+            $v = $line.Substring($eq + 1)
+            if ($k -ieq 'PATH') {
+              $afterPath = ($v -split ';') | Where-Object { $_ }
+              foreach ($entry in $afterPath) {
+                if ($beforePath -notcontains $entry) {
+                  $entry | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+                }
+              }
+            } elseif (-not $before.ContainsKey($k) -or $before[$k] -ne $v) {
+              "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
 
       - name: Build and smoke-test monoascii.exe CLI
         shell: pwsh

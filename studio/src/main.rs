@@ -44,9 +44,10 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("monoascii studio".into()),
+                    title: Some("MonoASCII Studio".into()),
                     ..Default::default()
                 }),
+                app_id: Some("monoascii-studio".to_string()),
                 window_min_size: Some(size(px(960.0), px(620.0))),
                 ..Default::default()
             },

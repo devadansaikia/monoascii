@@ -64,9 +64,16 @@ asan: $(SRCS) tests/test_unit.c include/monoascii.h include/ma_internal.h
 install: $(BIN)
 	install -d $(PREFIX)/bin
 	install -m 0755 $(BIN) $(PREFIX)/bin/monoascii
+	install -d $(PREFIX)/share/icons/hicolor/scalable/apps $(PREFIX)/share/applications
+	install -m 0644 assets/icon.svg $(PREFIX)/share/icons/hicolor/scalable/apps/monoascii-studio.svg
+	rm -f $(PREFIX)/share/icons/hicolor/1024x1024/apps/monoascii-studio.png
+	install -m 0644 assets/monoascii-studio.desktop $(PREFIX)/share/applications/monoascii-studio.desktop
 
 uninstall:
 	rm -f $(PREFIX)/bin/monoascii
+	rm -f $(PREFIX)/share/icons/hicolor/scalable/apps/monoascii-studio.svg
+	rm -f $(PREFIX)/share/icons/hicolor/1024x1024/apps/monoascii-studio.png
+	rm -f $(PREFIX)/share/applications/monoascii-studio.desktop
 
 clean:
 	rm -rf build $(LIB)

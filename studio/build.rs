@@ -166,8 +166,76 @@ fn main() {
     }
     if target_os == "windows" {
         println!("cargo:rustc-link-lib=user32");
+        embed_windows_icon(root_dir);
     } else {
         println!("cargo:rustc-link-lib=m");
         println!("cargo:rustc-link-lib=pthread");
+    }
+}
+
+fn embed_windows_icon(root_dir: &std::path::Path) {
+    let icon_path = root_dir.join("assets").join("icon.ico");
+    println!("cargo:rerun-if-changed={}", icon_path.display());
+    if !icon_path.is_file() {
+        println!("cargo:warning=assets/icon.ico not found; building without embedded Windows icon");
+        return;
+    }
+
+    let out_dir = match std::env::var_os("OUT_DIR") {
+        Some(v) => PathBuf::from(v),
+        None => return,
+    };
+    let rc_path = out_dir.join("monoascii_studio.rc");
+    let res_path = out_dir.join("monoascii_studio.res");
+
+    // Forward slashes are accepted cleanly by rc.exe and avoid backslash escaping pitfalls.
+    let icon_rc = icon_path.display().to_string().replace('\\', "/");
+    let rc_content = format!(
+        "1 ICON \"{icon_rc}\"\n\
+1 VERSIONINFO\n\
+FILEVERSION 0,1,0,0\n\
+PRODUCTVERSION 0,1,0,0\n\
+FILEOS 0x40004\n\
+FILETYPE 0x1\n\
+BEGIN\n\
+  BLOCK \"StringFileInfo\"\n\
+  BEGIN\n\
+    BLOCK \"040904B0\"\n\
+    BEGIN\n\
+      VALUE \"FileDescription\", \"MonoASCII Studio\"\n\
+      VALUE \"InternalName\", \"monoascii-studio\"\n\
+      VALUE \"OriginalFilename\", \"monoascii-studio.exe\"\n\
+      VALUE \"ProductName\", \"MonoASCII Studio\"\n\
+      VALUE \"ProductVersion\", \"0.1.0\"\n\
+    END\n\
+  END\n\
+  BLOCK \"VarFileInfo\"\n\
+  BEGIN\n\
+    VALUE \"Translation\", 0x0409, 1200\n\
+  END\n\
+END\n"
+    );
+
+    if let Err(err) = std::fs::write(&rc_path, rc_content) {
+        println!("cargo:warning=failed to write Windows resource script: {err}");
+        return;
+    }
+
+    match Command::new("rc.exe")
+        .arg("/nologo")
+        .arg(format!("/fo{}", res_path.display()))
+        .arg(&rc_path)
+        .output()
+    {
+        Ok(out) if out.status.success() && res_path.is_file() => {
+            println!("cargo:rustc-link-arg={}", res_path.display());
+        }
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            println!("cargo:warning=rc.exe failed to compile Windows icon resource: {msg}");
+        }
+        Err(err) => {
+            println!("cargo:warning=rc.exe not found ({err}); building without embedded Windows icon");
+        }
     }
 }
