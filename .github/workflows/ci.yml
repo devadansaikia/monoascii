@@ -19,8 +19,9 @@ jobs:
             build-essential pkg-config \
             libfreetype6-dev libfontconfig1-dev \
             libpng-dev libjpeg-dev libwebp-dev zlib1g-dev \
-            libxkbcommon-dev libwayland-dev libxcb1-dev libx11-dev \
-            libvulkan-dev libasound2-dev
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libvulkan-dev libasound2-dev
 
       - name: Build and test C99 engine (including ASan/UBSan)
         run: |

@@ -1,4 +1,4 @@
-# monoascii
+# MonoASCII
 
 A lightweight local C99 engine and cross-platform GPU-accelerated desktop studio that turns any image or video wallpaper into crisp monochrome or color ASCII artwork.
 
@@ -20,7 +20,7 @@ A lightweight local C99 engine and cross-platform GPU-accelerated desktop studio
 
 - **Linux (Debian/Ubuntu):**
   `sudo apt install build-essential pkg-config libfreetype6-dev libfontconfig1-dev libpng-dev libjpeg-dev libwebp-dev zlib1g-dev`
-  *(For `monoascii-studio`, also install: `libxkbcommon-dev libwayland-dev libxcb1-dev libx11-dev libvulkan-dev` and Rust via `rustup`.)*
+  *(For MonoASCII Studio, also install: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev` and Rust via `rustup`.)*
 - **macOS (Homebrew + Xcode CLT):**
   `xcode-select --install && brew install freetype fontconfig libpng jpeg-turbo webp pkg-config`
 - **Windows (MSVC + vcpkg):**
@@ -76,7 +76,7 @@ monoascii input.jpg wall.svg
 monoascii input.jpg --preview
 ```
 
-## monoascii-studio
+## MonoASCII Studio
 
 A native, dark-mode desktop studio built with standalone `gpui`, pairing a **cross-platform `wgpu` WGSL compute backend** (Vulkan on Linux, Metal on macOS, DX12 on Windows) with automatic fallback to the portable runtime-AVX2 C99 `MaSession` engine. Emits exact reproducible `monoascii` CLI flags via `Copy CLI`.
 
