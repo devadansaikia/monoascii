@@ -1,16 +1,54 @@
-MIT License
+MonoASCII Non-Commercial License
 
 Copyright (c) 2026 Adan Saikia
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+MonoASCII is intended primarily for personal use and community work.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to use,
+copy, modify, merge, publish, fork, and distribute the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following
+conditions:
+
+1. No Commercial Use. The Software, and any work based on it, may not be used
+   for commercial purposes. This includes selling it, including it in a paid
+   product or service, using it to earn revenue (including through advertising,
+   subscriptions, sponsorships, or donations), or distributing it to promote a
+   business. Giving credit does not permit commercial use. Merely using the
+   Software, including at a workplace, is not commercial use.
+
+   Images and videos that you create with the Software from your own or
+   properly licensed source material are yours, and may be used for any
+   purpose, including commercially.
+
+2. Source Availability. Any publicly distributed fork, rebrand, or other work
+   based on the Software must make its complete, human-readable source code
+   publicly available, free of charge, under this same license.
+
+3. Rebranding. The Software, or any work based on it, may not be publicly
+   distributed under a different name or branding unless it:
+   (a) contains meaningful modifications, such as substantive new or improved
+       functionality, fixes, or design work (changes limited to the name, logo,
+       icons, colors, themes, wallpapers, text, or code formatting do not
+       qualify);
+   (b) states that it has been modified; and
+   (c) clearly displays the following credit, both within the product and on
+       its repository, listing, or download page:
+
+       "Based on MonoASCII by Adan Saikia
+       (https://github.com/devadansaikia/monoascii)"
+
+   A fork maintained on a code hosting platform for development or contribution
+   is not, by itself, considered rebranding.
+
+4. Notice and Downstream Terms. The above copyright notice and this license
+   shall be included in all copies or substantial portions of the Software.
+   These conditions apply to all works based on it and may not be removed or
+   weakened.
+
+Unless expressly stated otherwise, contributions submitted to this project are
+provided under this license. Any use not permitted above requires separate
+written permission from the copyright holder.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

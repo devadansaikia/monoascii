@@ -3,7 +3,7 @@ name = "monoascii-studio"
 version = "0.1.0"
 edition = "2024"
 description = "Cross-platform dark-mode desktop studio for live-grading ASCII stills and video wallpapers"
-license = "MIT"
+license-file = "../LICENSE"
 publish = false
 
 [[bin]]
