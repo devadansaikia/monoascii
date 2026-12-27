@@ -21,7 +21,7 @@ jobs:
             libpng-dev libjpeg-dev libwebp-dev zlib1g-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libx11-dev libvulkan-dev libasound2-dev
+            libx11-dev libvulkan-dev libasound2-dev ffmpeg
 
       - name: Build and test C99 engine (including ASan/UBSan)
         run: |
@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Homebrew dependencies
-        run: brew install freetype fontconfig libpng jpeg-turbo webp pkg-config
+        run: brew install freetype fontconfig libpng jpeg-turbo webp pkg-config ffmpeg
 
       - name: Build and test C99 engine
         run: |

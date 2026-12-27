@@ -460,6 +460,12 @@ static void test_light_backdrop_vs_bright_photo_auto(void) {
 }
 
 static void test_video_pipeline_and_temporal_lock(void) {
+    if (system("command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1") != 0) {
+        printf("SKIP (ffmpeg/ffprobe not found) -- ");
+        fflush(stdout);
+        return;
+    }
+
     char in_mp4[256], out_mp4[256];
     make_tmp_path(in_mp4, sizeof(in_mp4), "vid_in.mp4");
     make_tmp_path(out_mp4, sizeof(out_mp4), "vid_out.mp4");
