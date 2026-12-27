@@ -1,0 +1,3 @@
+# Known upstream leak in Ubuntu's libfontconfig/libexpat XML parser during FcInit()
+leak:libfontconfig
+leak:FcInit

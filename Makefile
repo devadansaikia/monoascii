@@ -54,7 +54,7 @@ asan: $(SRCS) tests/test_unit.c include/monoascii.h include/ma_internal.h
 	$(CC) -std=c99 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 		-Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(FC_CFLAGS) $(INCLUDES) \
 		$(SRCS) tests/test_unit.c -o build/test_asan $(LIBS)
-	./build/test_asan
+	LSAN_OPTIONS="suppressions=tests/lsan.supp$${LSAN_OPTIONS:+:$$LSAN_OPTIONS}" ./build/test_asan
 
 install: $(BIN)
 	install -d $(PREFIX)/bin
