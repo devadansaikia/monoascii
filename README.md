@@ -9,8 +9,7 @@
 <p align="center">
   <img src="assets/demo.webp" width="100%" alt="An ASCII live wallpaper made with MonoASCII, running on a desktop" />
 </p>
-<h4 align="center">(Here's my rice, if you care)</h4>
-<br><br>
+<p align="center"><sub>(Here's my rice, if you care)</sub></p>
 
 ## A little demo
 
@@ -26,7 +25,7 @@
 
 ## One video, many looks
 
-Same frame, different presets. Of course you can tweak the values all you want, and create your own presets according to your taste.
+Same frame, different presets. Of course you can tweak every value and save your own presets.
 
 <table>
   <tr>
@@ -45,9 +44,9 @@ Same frame, different presets. Of course you can tweak the values all you want, 
 
 ## Why does this exist?
 
-Generic wallpapers start feeling boring at some point, and it's a hassle to find genuinely good ASCII wallpapers, especially live wallpapers. MonoASCII takes an image or a video and redraws it in ASCII, monochrome or color, sharp enough to actually sit behind your windows.
+Generic wallpapers start feeling boring at some point, and it's a hassle to find genuinely good ASCII ones, especially live wallpapers. MonoASCII takes an image or a video and redraws it in ASCII, monochrome or color, sharp enough to actually sit behind your windows.
 
-It comes in two flavors: **`monoascii`** is the CLI tool for quick generation, and **`monoascii-studio`** is a desktop app for editing with a real-time preview until it's exactly to your taste. You can then **export** it as an image or a video.
+It comes in two flavors: **`monoascii`** is the CLI tool for quick generation, and **`monoascii-studio`** is a desktop app for editing with a real-time preview until it's exactly to your taste. You can then export it as an image or a video.
 
 ## What's in it
 
@@ -61,23 +60,81 @@ It comes in two flavors: **`monoascii`** is the CLI tool for quick generation, a
 
 ## Installation
 
-You'll need a few libraries first.
+### Download (Recommended)
 
-- **Linux (Debian/Ubuntu):**
-  `sudo apt install build-essential pkg-config libfreetype6-dev libfontconfig1-dev libpng-dev libjpeg-dev libwebp-dev zlib1g-dev`
-  *(For MonoASCII Studio, also install: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev` and Rust via `rustup`.)*
-- **macOS (Homebrew + Xcode CLT):**
-  `xcode-select --install && brew install freetype libpng jpeg-turbo webp pkg-config` *(add `fontconfig` optionally if you want Fontconfig matching in the CLI)*
-- **Windows (MSVC + vcpkg):**
-  Install `freetype`, `libpng`, `libjpeg-turbo`, `libwebp`, and `zlib` via `vcpkg` (plus `pkgconf` on `PATH` so `studio/build.rs` discovers include/link flags cleanly).
-- **Optional (video):** `ffmpeg` and `ffprobe` on `PATH` for video probing, live preview playback, thumbnails, and video export.
+Grab prebuilt binaries from the [latest GitHub Release](https://github.com/devadansaikia/monoascii/releases/latest):
 
-### CLI
+- **Windows:** Download `monoascii-windows-x86_64.zip`, unzip, and double-click `monoascii-studio.exe` (or run `monoascii.exe` from PowerShell). No extra libraries needed. For video support, run `winget install Gyan.FFmpeg`.
+- **Linux (x86-64):** Download `monoascii-linux-x86_64.tar.gz` and extract `monoascii` and `monoascii-studio` into `~/.local/bin/` (plus `ffmpeg` for video).
+- **macOS (Apple Silicon):** Download `monoascii-macos-arm64.tar.gz`, install runtime libs via `brew install freetype libpng jpeg-turbo webp` (plus `ffmpeg` for video), and run `xattr -cr monoascii monoascii-studio` once since the binaries are unsigned.
+
+### Build from source
+
+Optional: `ffmpeg` and `ffprobe` on `PATH` for video support. For Studio, install Rust via [`rustup`](https://rustup.rs).
+
+<details>
+<summary><b>Arch Linux</b></summary>
+
+```bash
+# CLI
+sudo pacman -S --needed base-devel pkgconf freetype2 fontconfig libpng libjpeg-turbo libwebp zlib
+
+# Studio extras
+sudo pacman -S --needed libxkbcommon libxkbcommon-x11 wayland libxcb libx11 vulkan-icd-loader vulkan-headers
+```
+
+</details>
+
+<details>
+<summary><b>Fedora</b></summary>
+
+```bash
+# CLI
+sudo dnf install gcc make pkgconf-pkg-config freetype-devel fontconfig-devel libpng-devel libjpeg-turbo-devel libwebp-devel zlib-devel
+
+# Studio extras
+sudo dnf install libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libxcb-devel libX11-devel vulkan-loader-devel
+```
+
+</details>
+
+<details>
+<summary><b>Debian / Ubuntu</b></summary>
+
+```bash
+# CLI
+sudo apt install build-essential pkg-config libfreetype6-dev libfontconfig1-dev libpng-dev libjpeg-dev libwebp-dev zlib1g-dev
+
+# Studio extras
+sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev
+```
+
+</details>
+
+<details>
+<summary><b>macOS (Homebrew + Xcode CLT)</b></summary>
+
+```bash
+xcode-select --install
+brew install freetype libpng jpeg-turbo webp pkg-config
+# Optional: add `fontconfig` if you want Fontconfig matching in the CLI
+```
+
+</details>
+
+<details>
+<summary><b>Windows (MSVC + vcpkg)</b></summary>
+
+Install `freetype`, `libpng`, `libjpeg-turbo`, `libwebp`, and `zlib` via `vcpkg`, and make sure `pkgconf` is on `PATH` so `studio/build.rs` discovers include and link flags cleanly.
+
+</details>
 
 ```bash
 git clone https://github.com/devadansaikia/monoascii.git
 cd monoascii
 ```
+
+#### CLI
 
 ```bash
 make              # portable build with runtime x86-64 AVX2+FMA dispatch
@@ -86,14 +143,14 @@ make PORTABLE=1   # disable host vector extensions explicitly
 make install      # installs to ~/.local/bin/monoascii
 ```
 
-### Studio
+#### Studio
 
 ```bash
-cd studio && cargo build --release
-./target/release/monoascii-studio [file-or-folder]
+cargo build --release --manifest-path studio/Cargo.toml
+./studio/target/release/monoascii-studio [file-or-folder]
 ```
 
-Install both release binaries to `~/.local/bin/` (run `make` under **CLI** first if you haven't built `build/monoascii` yet):
+Install both release binaries to `~/.local/bin/` (run `make` first if you haven't built the CLI yet):
 
 ```bash
 install -m 755 build/monoascii ~/.local/bin/monoascii
@@ -112,7 +169,7 @@ monoascii input.jpg wallpaper.png --preset crisp
 # Fine 8px lattice for dense photography
 monoascii input.jpg wallpaper.png --preset fine
 
-# Directional etched line-art for anime, manga, sketches
+# Directional etched line-art for anime, manga, and sketches
 monoascii input.png wallpaper.png --preset etching
 
 # Monochrome CRT phosphor green or archival paper print
@@ -142,14 +199,14 @@ monoascii input.jpg --preview
 
 ## Using the Studio
 
-For people who don't wanna mess with the CLI, we have a desktop application too (A full editor that allows you to open a file or a folder and make tweaks and preview it live):
+If you don't wanna mess with the CLI, there's a desktop app too—a full editor where you can open a file or folder, tweak settings, and preview everything live:
 
 1. Hit **Open** and pick an image, video, or folder (or just drag it in).
 2. Click a preset until something looks good.
 3. Fiddle with sliders until it looks *right*.
 4. **Export**, or **Copy CLI** to repeat the same look from the terminal.
 
-Presets and type are on the left, color and tone are on the right, your art sits in the middle.
+Presets and type are on the left, color and tone are on the right, and your art sits in the middle.
 
 <p align="center">
   <img src="assets/studio.webp" width="100%" alt="MonoASCII Studio with presets on the left, the preview in the middle, and color and tone controls on the right" />
@@ -219,7 +276,7 @@ Presets and type are on the left, color and tone are on the right, your art sits
 | :--- | :--- |
 | **Grid Size** (6 to 24 px) | Size of each character. Smaller means more detail, bigger means chunkier. |
 | **Line Height** (0.75 to 1.20) | Space between rows. Lower packs them tighter. |
-| **Charset** | Which characters get used. **Std** is the standard set, **Edt** an editorial one, **Min** a pared-back one, **Blk** mixes ASCII characters with Unicode block shades and half-blocks, and **Full** all printable ASCII. |
+| **Charset** | Which characters get used. **Std** is the standard set, **Edt** an editorial one, **Min** a pared-back one, **Blk** mixes ASCII characters with Unicode block shades and half-blocks, and **Full** is all printable ASCII. |
 | **Render Mode** | How characters are picked. **Auto** decides for you. **Hyb** mixes shading and shapes, **Pure** is strict two-color, **Tone** is smooth shading, **Edge** is etched line art, and **Ink** suits sketches and bright drawings. |
 | **Font** | Any installed monospace font. |
 
@@ -266,7 +323,7 @@ Presets and type are on the left, color and tone are on the right, your art sits
 | **1080p** / **1440p** / **Source** | Size of the exported file. |
 | Camera icon | Save the current video frame as a PNG. |
 | **Copy CLI** | Copy the matching `monoascii` command. |
-| **Export** | Save a PNG or a video. For video, pick the format, **Quality (CRF)** (`Crisp 24`, `Balanced 31`, or `Small 36`), pixel format, and **Mute audio (wallpaper)** (hidden if the source has no audio or when exporting WebM). `yuv444p` keeps colored text sharper, while `yuv420p` plays in more places. |
+| **Export** | Save a PNG or a video. For video, pick the format, **Quality (CRF)** (`Crisp 24`, `Balanced 31`, or `Small 36`), pixel format, and **Mute audio (wallpaper)** (hidden when the source has no audio or when exporting WebM). `yuv444p` keeps colored text sharper, while `yuv420p` plays in more places. |
 
 </details>
 
@@ -290,14 +347,14 @@ Presets and type are on the left, color and tone are on the right, your art sits
 
 ## Some nerd stuff
 
-If you wanna see what's going on under the hood, here you go: 
+If you wanna see what's going on under the hood... here you go:
 
 <details>
 <summary><b>How it picks characters</b></summary>
 
-Linear-light Mitchell resampling (`cover`, `contain`, `stretch`) and CIE `L*` perceptual tone mapping.
+- Linear-light Mitchell resampling (`cover`, `contain`, `stretch`) and CIE `L*` perceptual tone mapping.
 - Tile-based CLAHE local contrast with noise-floor gating and pre-quantize unsharp detail boost.
-- Full-resolution Scharr structure-tensor edge orientation, 12-zone staggered Gaussian shape calibration with external directional contrast enhancement, and 2x2x4-orientation HOG stroke/corner/curve matching across the full ASCII vocabulary.
+- Full-resolution Scharr structure-tensor edge orientation, 12-zone staggered Gaussian shape calibration with external directional contrast enhancement, and 2×2×4-orientation HOG stroke/corner/curve matching across the full ASCII vocabulary.
 - Edge-aware serpentine Floyd-Steinberg dithering + Interleaved Gradient Noise micro-stippling + smooth-region isotropy preference (eliminates banding and letter-soup artifacts in smooth skies and gradients).
 - True character opacity shading (`--floor`) paired with pure-black shadow preservation (`--black-floor`) and Weber-contrast + DoG outline priority (`--edge-focus`, `--edge-boost`).
 - Automatic light-paper ink detection (`--mode auto`) so manga/ink sketches render cleanly on dark or light backgrounds without white-block blowout.
@@ -311,7 +368,7 @@ Linear-light Mitchell resampling (`cover`, `contain`, `stretch`) and CIE `L*` pe
 - FreeType rasterization stays 100% C99-authoritative (`ma_session_get_atlas`) and is uploaded once per font/size/charset change.
 - Automatically rejects CPU/software rasterizers via `wgpu::DeviceType::Cpu` (e.g., Lavapipe, llvmpipe, SwiftShader, WARP) and falls back seamlessly to CPU `MaSession` if no hardware GPU is available or on any runtime validation/OOM error.
 - Override backend selection anytime with `MONOASCII_BACKEND=auto|gpu|cpu` (default: `auto`).
-- Unlocks **native full-res `2560×1440` live video playback** on GPU (zero `6px` downscale dimming or scanline shift) and keeps `1080p` scaling on CPU fallback. Exact serpentine error diffusion stays enabled for settled still images; paused video frames match live playback and exported video (`fast = true`).
+- Unlocks **native full-res 2560×1440 live video playback** on GPU (no preview downscaling or brightness shift) and keeps 1080p scaling on CPU fallback. Exact serpentine error diffusion stays enabled for settled still images; paused video frames match live playback and exported video (`fast = true`).
 
 **Verified AC-power performance** (`Intel(R) Graphics (RPL-P)` integrated Vulkan, `65.9 GB/s` memcpy RW, `balanced` profile):
 

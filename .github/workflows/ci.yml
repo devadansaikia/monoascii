@@ -98,6 +98,13 @@ jobs:
         with:
           workspaces: studio
 
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and smoke-test monoascii.exe CLI
+        shell: pwsh
+        run: ./scripts/build-cli-win.ps1
+
       - name: Test and build monoascii-studio
         working-directory: studio
         env:
