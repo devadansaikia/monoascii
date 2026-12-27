@@ -4,14 +4,50 @@
   <b>Bless your desktop with the beauty of ASCII</b><br />
   C99 CLI · GPU studio · runs locally · no accounts, no telemetry
 </p>
+<br>
 
-<!-- Add your showcase here: a short looping clip first, then a before/after. -->
+<p align="center">
+  <img src="assets/demo.webp" width="100%" alt="An ASCII live wallpaper made with MonoASCII, running on a desktop" />
+</p>
+<h4 align="center">(Here's my rice, if you care)</h4>
+<br><br>
+
+## A little demo
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="assets/before.webp" width="100%" alt="Original artwork of a king raising a crown" /><br /><sub>Before</sub></td>
+    <td align="center" width="50%"><img src="assets/after.webp" width="100%" alt="The same artwork redrawn in ASCII characters" /><br /><sub>After</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Demo art comes from third-party wallpapers and belongs to its original creators. The MonoASCII license doesn't cover it.</sub></p>
+<br>
+
+## One video, many looks
+
+Same frame, different presets. Of course you can tweak the values all you want, and create your own presets according to your taste.
+
+<table>
+  <tr>
+    <td align="center"><img src="assets/editorial-color.webp" alt="Editorial Color preset" /><br /><sub>Editorial Color</sub></td>
+    <td align="center"><img src="assets/editorial-mono.webp" alt="Editorial Mono preset" /><br /><sub>Editorial Mono</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="assets/fine-color.webp" alt="Fine Color preset" /><br /><sub>Fine Color</sub></td>
+    <td align="center"><img src="assets/fine-mono.webp" alt="Fine Mono preset" /><br /><sub>Fine Mono</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="assets/coarse-16px.webp" alt="Coarse 16px preset" /><br /><sub>Coarse 16px</sub></td>
+    <td align="center"><img src="assets/vivid-poster.webp" alt="Vivid Poster preset" /><br /><sub>Vivid Poster</sub></td>
+  </tr>
+</table>
 
 ## Why does this exist?
 
-Because a normal wallpaper just wasn't made of enough text. MonoASCII takes an image or a video and redraws it in ASCII, monochrome or color, sharp enough to actually sit behind your windows.
+Generic wallpapers start feeling boring at some point, and it's a hassle to find genuinely good ASCII wallpapers, especially live wallpapers. MonoASCII takes an image or a video and redraws it in ASCII, monochrome or color, sharp enough to actually sit behind your windows.
 
-It comes in two flavors: `monoascii` for the terminal folks, and **MonoASCII Studio** for when you'd rather drag sliders until it looks right. Studio has a **Copy CLI** button, so you can tune by eye and script it later.
+It comes in two flavors: **`monoascii`** is the CLI tool for quick generation, and **`monoascii-studio`** is a desktop app for editing with a real-time preview until it's exactly to your taste. You can then **export** it as an image or a video.
 
 ## What's in it
 
@@ -57,7 +93,7 @@ cd studio && cargo build --release
 ./target/release/monoascii-studio [file-or-folder]
 ```
 
-Install both release binaries to `~/.local/bin/`:
+Install both release binaries to `~/.local/bin/` (run `make` under **CLI** first if you haven't built `build/monoascii` yet):
 
 ```bash
 install -m 755 build/monoascii ~/.local/bin/monoascii
@@ -104,9 +140,139 @@ monoascii input.jpg wall.svg
 monoascii input.jpg --preview
 ```
 
-## Keyboard Shortcuts
+## Using the Studio
 
-Mouse users, you can stay this time. There are sliders.
+For people who don't wanna mess with the CLI, we have a desktop application too (A full editor that allows you to open a file or a folder and make tweaks and preview it live):
+
+1. Hit **Open** and pick an image, video, or folder (or just drag it in).
+2. Click a preset until something looks good.
+3. Fiddle with sliders until it looks *right*.
+4. **Export**, or **Copy CLI** to repeat the same look from the terminal.
+
+Presets and type are on the left, color and tone are on the right, your art sits in the middle.
+
+<p align="center">
+  <img src="assets/studio.webp" width="100%" alt="MonoASCII Studio with presets on the left, the preview in the middle, and color and tone controls on the right" />
+</p>
+
+<!-- ### From Studio to desktop
+
+<p align="center">
+  <img src="assets/studio-to-desktop.webp" width="100%" alt="Switching from MonoASCII Studio to the finished live wallpaper on the desktop" />
+</p> -->
+
+<details>
+<summary><b>Top bar and playback</b></summary>
+
+<p align="center">
+  <img src="assets/open-menu.webp" width="495" alt="The Open menu with image, video, and folder options" />
+</p>
+
+<p align="center">
+  <img src="assets/file-picker.webp" width="700" alt="Picking a video in the file dialog" />
+</p>
+
+<p align="center">
+  <img src="assets/folder-browser.webp" width="457" alt="Browsing the files in a folder with thumbnails" />
+</p>
+
+<p align="center">
+  <img src="assets/zen-mode.webp" width="100%" alt="Playing a video and switching into Zen Mode" />
+</p>
+
+| Control | What it does |
+| :--- | :--- |
+| Panel buttons (both corners) | Show or hide the left and right panels. |
+| **Open** | Open an image, video, or folder. *(The dialog filters PNG/JPG/WebP/BMP; `.ppm`/`.pgm` still work via CLI or drag-and-drop.)* |
+| Save icon | Quick Save a copy into a `monoascii/` folder next to the original. |
+| `<` `16 / 18` `>` | Step through the files in a folder, or click the number to browse thumbnails. |
+| Info strip | Videos show source resolution, FPS, length, ASCII grid size, and render time; stills show ASCII grid size, output target size, and render time (both append `· GPU` when running on GPU). |
+| **Fit** / **1:1** | Fit to the window, or view actual pixels. |
+| Eye icon | Compare with the original. |
+| Full-screen icon | Zen Mode, which hides everything but the art. |
+| Play button and timeline | Play, pause, and scrub through videos. |
+
+</details>
+
+<details>
+<summary><b>Presets</b></summary>
+
+<p align="center">
+  <img src="assets/preset-search.webp" width="346" alt="Searching presets and pinning them" />
+</p>
+
+<p align="center">
+  <img src="assets/save-preset.webp" width="425" alt="Saving a new preset and pinning it to the grid" />
+</p>
+
+- **Pinned** holds six one-click looks. **Library** holds the rest, including your own.
+- Search by name, or filter by **All**, **Mine**, and **Built-in**. The pin icon keeps a preset in the grid.
+- A `*` next to the preset name means you've changed something since loading it.
+- Use the buttons next to the name to save a new preset, revert your changes, or find more options such as import and export.
+
+</details>
+
+<details>
+<summary><b>Grid and type</b></summary>
+
+| Setting | What it does |
+| :--- | :--- |
+| **Grid Size** (6 to 24 px) | Size of each character. Smaller means more detail, bigger means chunkier. |
+| **Line Height** (0.75 to 1.20) | Space between rows. Lower packs them tighter. |
+| **Charset** | Which characters get used. **Std** is the standard set, **Edt** an editorial one, **Min** a pared-back one, **Blk** mixes ASCII characters with Unicode block shades and half-blocks, and **Full** all printable ASCII. |
+| **Render Mode** | How characters are picked. **Auto** decides for you. **Hyb** mixes shading and shapes, **Pure** is strict two-color, **Tone** is smooth shading, **Edge** is etched line art, and **Ink** suits sketches and bright drawings. |
+| **Font** | Any installed monospace font. |
+
+</details>
+
+<details>
+<summary><b>Color and glow</b></summary>
+
+| Setting | What it does |
+| :--- | :--- |
+| **Mono** | One ink color on one background. |
+| **Mask** | Characters take their colors from the original. |
+| **Vivid** | Like Mask, but brighter, so dark areas don't get muddy. |
+| **Bloom** (0 to 0.80) | Glow around the characters. |
+| **Color Sat** (0 to 2) | How saturated the colors are in Mask and Vivid. |
+| **FG Ink** / **BG Surface** | Character color and background color. |
+
+</details>
+
+<details>
+<summary><b>Tone</b></summary>
+
+| Setting | What it does |
+| :--- | :--- |
+| **Contrast** (0.50 to 2.50) | Difference between lights and darks. |
+| **Brightness** (-0.40 to +0.40) | Makes the whole thing lighter or darker. |
+| **Gamma** (0.50 to 2.00) | Adjusts the midtones. |
+| **Edge Focus** (0 to 1) | How strongly outlines stand out. |
+| **Black Floor** (0 to 0.300) | Anything darker than this turns clean black. Raise it to get rid of noisy shadows. |
+| **Auto Tone** | Balances the tones for you. |
+| **Invert** | Flips light and dark. |
+
+</details>
+
+<details>
+<summary><b>Output and export</b></summary>
+
+<p align="center">
+  <img src="assets/export.webp" width="456" alt="The video export dialog" />
+</p>
+
+| Control | What it does |
+| :--- | :--- |
+| **1080p** / **1440p** / **Source** | Size of the exported file. |
+| Camera icon | Save the current video frame as a PNG. |
+| **Copy CLI** | Copy the matching `monoascii` command. |
+| **Export** | Save a PNG or a video. For video, pick the format, **Quality (CRF)** (`Crisp 24`, `Balanced 31`, or `Small 36`), pixel format, and **Mute audio (wallpaper)** (hidden if the source has no audio or when exporting WebM). `yuv444p` keeps colored text sharper, while `yuv420p` plays in more places. |
+
+</details>
+
+**Slider tricks:** scroll over one to adjust it, click its number to type a value, and double-click to reset it.
+
+## Keyboard Shortcuts
 
 | Shortcut | Action |
 |---|---|
@@ -122,9 +288,9 @@ Mouse users, you can stay this time. There are sliders.
 | Hold `C` | Compare original source image / frame |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Scale UI up / down / reset to 100% |
 
-## Nerd Stuff
+## Some nerd stuff
 
-Open these if you want to know what's going on under the hood.
+If you wanna see what's going on under the hood, here you go: 
 
 <details>
 <summary><b>How it picks characters</b></summary>
@@ -143,7 +309,7 @@ Linear-light Mitchell resampling (`cover`, `contain`, `stretch`) and CIE `L*` pe
 
 - Runs the full interactive & video pipeline (`resample → CIE L* → histogram/Auto-Tone → 48-tile CLAHE → Scharr/ink → 12-zone/HOG glyph match → glyph blit → hue-safe bilinear bloom → direct BGRA8`) in a single `wgpu` command submission using baseline `Features::empty()` / `Limits::default()`.
 - FreeType rasterization stays 100% C99-authoritative (`ma_session_get_atlas`) and is uploaded once per font/size/charset change.
-- Automatically rejects software rasterizers (`Lavapipe` / `llvmpipe` / `SwiftShader` / `WARP`) and falls back seamlessly to CPU `MaSession` if no hardware GPU is available or on any runtime validation/OOM error.
+- Automatically rejects CPU/software rasterizers via `wgpu::DeviceType::Cpu` (e.g., Lavapipe, llvmpipe, SwiftShader, WARP) and falls back seamlessly to CPU `MaSession` if no hardware GPU is available or on any runtime validation/OOM error.
 - Override backend selection anytime with `MONOASCII_BACKEND=auto|gpu|cpu` (default: `auto`).
 - Unlocks **native full-res `2560×1440` live video playback** on GPU (zero `6px` downscale dimming or scanline shift) and keeps `1080p` scaling on CPU fallback. Exact serpentine error diffusion stays enabled for settled still images; paused video frames match live playback and exported video (`fast = true`).
 
@@ -161,7 +327,7 @@ Linear-light Mitchell resampling (`cover`, `contain`, `stretch`) and CIE `L*` pe
 <summary><b>Cross-platform notes</b></summary>
 
 - The default C99 build is portable across older x86-64 CPUs and ARM64 (no unconditional `-mavx2 -mfma` flags) and uses runtime CPUID AVX2+FMA dispatch on modern x86-64 hosts; pass `NATIVE=1` to `make` for `-march=native`.
-- `studio/build.rs` compiles the C engine directly via `cc` (no GNU `make` required for `cargo build`), using OS-native config paths (`~/.config`, `~/Library/Application Support`, `%APPDATA%`) and a recursive monospace font fallback scanner when `fc-list` is unavailable.
+- `studio/build.rs` compiles the C engine directly via `cc` (no GNU `make` required for `cargo build`), using OS-native config paths (`~/.config`, `~/Library/Application Support`, `%APPDATA%`). For font discovery, Studio uses `fc-list` with a recursive monospace directory fallback when unavailable; the C engine uses Fontconfig (`MA_HAS_FONTCONFIG`) with its own OS font directory-scan fallback when built without Fontconfig.
 
 </details>
 
@@ -173,7 +339,7 @@ make test                                              # C unit tests
 make asan                                              # AddressSanitizer + UndefinedBehaviorSanitizer checks
 cd studio && cargo test --release                      # Rust unit + GPU fidelity/smoke tests (skips GPU test cleanly on CPU-only runners)
 cd studio && MONOASCII_BACKEND=cpu cargo test --release
-python3 tests/eval_visual.py
+python3 tests/eval_visual.py                           # requires numpy, Pillow, ffmpeg; set MONOASCII_WALL_ROOT to your wallpapers dir
 ```
 
 </details>

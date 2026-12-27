@@ -9,6 +9,8 @@ build/
 *.ppm
 !tests/fixtures/*
 !studio/assets/icons/*.svg
+!assets/*.webp
+/assets/studio-to-desktop.webp
 .pytest_cache/
 __pycache__/
 libmonoascii.a
