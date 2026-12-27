@@ -4,8 +4,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
+#ifdef __linux__
 #include <dirent.h>
+#endif
 
 static const MaTheme g_themes[] = {
     { "obsidian",  "Crisp alabaster ink on deep carbon (#0B0B0B)",   {236, 236, 236}, { 11,  11,  11} },
@@ -368,6 +379,7 @@ bool ma_is_video_path(const char *path) {
 
 void ma_detect_screen_size(int *out_w, int *out_h) {
     int best_w = 1920, best_h = 1080;
+#ifdef __linux__
     DIR *d = opendir("/sys/class/drm");
     if (d) {
         struct dirent *ent;
@@ -405,6 +417,14 @@ void ma_detect_screen_size(int *out_w, int *out_h) {
         }
         closedir(d);
     }
+#elif defined(_WIN32)
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w >= 320 && h >= 200) {
+        best_w = w;
+        best_h = h;
+    }
+#endif
     *out_w = best_w;
     *out_h = best_h;
 }

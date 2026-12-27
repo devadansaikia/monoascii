@@ -6,9 +6,17 @@ SIMD_FLAGS := -march=native
 else
 SIMD_FLAGS :=
 endif
-CFLAGS   := -std=c99 -O3 -ftree-vectorize -fno-math-errno -ffp-contract=fast $(SIMD_FLAGS) -Wall -Wextra -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L
-INCLUDES := -Iinclude $(shell pkg-config --cflags freetype2 fontconfig libpng libjpeg libwebp)
-LIBS     := $(shell pkg-config --libs freetype2 fontconfig libpng libjpeg libwebp) -lz -lm -lpthread
+HAS_FC   := $(shell pkg-config --exists fontconfig 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAS_FC),1)
+FC_CFLAGS := -DMA_HAS_FONTCONFIG=1 $(shell pkg-config --cflags fontconfig)
+FC_LIBS   := $(shell pkg-config --libs fontconfig)
+else
+FC_CFLAGS :=
+FC_LIBS   :=
+endif
+CFLAGS   := -std=c99 -O3 -ftree-vectorize -fno-math-errno -ffp-contract=fast $(SIMD_FLAGS) -Wall -Wextra -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L $(FC_CFLAGS)
+INCLUDES := -Iinclude $(shell pkg-config --cflags freetype2 libpng libjpeg libwebp)
+LIBS     := $(shell pkg-config --libs freetype2 libpng libjpeg libwebp) $(FC_LIBS) -lz -lm -lpthread
 
 SRCS     := src/image_io.c src/font.c src/preprocess.c src/engine.c src/palette.c src/workers.c src/video.c
 OBJS     := $(patsubst src/%.c,build/%.o,$(SRCS))
@@ -37,14 +45,14 @@ $(BIN): $(OBJS) $(MAIN_OBJ)
 
 test: $(OBJS) tests/test_unit.c include/monoascii.h include/ma_internal.h
 	@mkdir -p build
-	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(INCLUDES) \
+	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(FC_CFLAGS) $(INCLUDES) \
 		$(SRCS) tests/test_unit.c -o $(TEST_BIN) $(LIBS)
 	./$(TEST_BIN)
 
 asan: $(SRCS) tests/test_unit.c include/monoascii.h include/ma_internal.h
 	@mkdir -p build
 	$(CC) -std=c99 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
-		-Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(INCLUDES) \
+		-Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L $(FC_CFLAGS) $(INCLUDES) \
 		$(SRCS) tests/test_unit.c -o build/test_asan $(LIBS)
 	./build/test_asan
 

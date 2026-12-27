@@ -1,19 +1,37 @@
 #include "monoascii.h"
 
+#ifdef MA_HAS_FONTCONFIG
 #include <fontconfig/fontconfig.h>
+#endif
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <io.h>
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 static bool file_exists_readable(const char *path) {
+#ifdef _WIN32
+    return path && _access(path, 4) == 0;
+#else
     return path && access(path, R_OK) == 0;
+#endif
 }
 
+#ifdef MA_HAS_FONTCONFIG
 static bool resolve_font_fc(const char *query, char *out_path, size_t path_cap,
                             char *out_family, size_t fam_cap) {
     FcPattern *pat = FcNameParse((const FcChar8 *)(query ? query : "monospace"));
@@ -43,6 +61,218 @@ static bool resolve_font_fc(const char *query, char *out_path, size_t path_cap,
     FcPatternDestroy(match);
     return ok;
 }
+#else
+static bool ascii_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    for (const char *h = hay; *h; h++) {
+        const char *p = h;
+        const char *q = needle;
+        while (*p && *q && tolower((unsigned char)*p) == tolower((unsigned char)*q)) {
+            p++;
+            q++;
+        }
+        if (*q == '\0') return true;
+    }
+    return false;
+}
+
+static bool is_font_ext(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot) return false;
+    return (tolower((unsigned char)dot[1]) == 't' && tolower((unsigned char)dot[2]) == 't' &&
+            tolower((unsigned char)dot[3]) == 'f' && dot[4] == '\0') ||
+           (tolower((unsigned char)dot[1]) == 'o' && tolower((unsigned char)dot[2]) == 't' &&
+            tolower((unsigned char)dot[3]) == 'f' && dot[4] == '\0');
+}
+
+static void copy_str_trunc(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void extract_font_stem(const char *path, char *out, size_t cap) {
+    if (!path || cap == 0) return;
+    const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    const char *base = path;
+    if (slash && slash + 1 > base) base = slash + 1;
+    if (bslash && bslash + 1 > base) base = bslash + 1;
+    copy_str_trunc(out, cap, base);
+    char *dot = strrchr(out, '.');
+    if (dot) *dot = '\0';
+}
+
+typedef struct {
+    const char *query;
+    char best_path[1024];
+    int best_score;
+} FontSearchState;
+
+static int score_font_candidate(const char *filename, const char *query) {
+    if (!is_font_ext(filename)) return -1;
+    if (ascii_contains_ci(filename, "emoji") ||
+        ascii_contains_ci(filename, "signwriting")) {
+        return -1;
+    }
+
+    int score = 0;
+    if (query && query[0] != '\0') {
+        if (!ascii_contains_ci(filename, query)) return -1;
+        score = 100;
+        if (ascii_contains_ci(filename, "italic") || ascii_contains_ci(filename, "oblique")) {
+            score -= 40;
+        }
+        if (ascii_contains_ci(filename, "regular")) score += 20;
+        if (ascii_contains_ci(filename, "bold") || ascii_contains_ci(filename, "light") ||
+            ascii_contains_ci(filename, "thin")) {
+            score -= 5;
+        }
+        return score;
+    }
+
+    if (ascii_contains_ci(filename, "italic") || ascii_contains_ci(filename, "oblique")) {
+        return -1;
+    }
+
+    static const struct { const char *needle; int pts; } PREFS[] = {
+        { "jetbrains",       120 },
+        { "cascadiamono",    110 },
+        { "cascadiacode",    108 },
+        { "hack",            105 },
+        { "dejavusansmono",  102 },
+        { "liberationmono",  100 },
+        { "notosansmono",     98 },
+        { "consola",          96 },
+        { "menlo",            95 },
+        { "sfmono",           94 },
+        { "firacode",         92 },
+        { "sourcecodepro",    90 },
+        { "ubuntumono",       88 },
+        { "inconsolata",      86 },
+        { "iosevka",          85 },
+        { "lucon",            82 },
+        { "cour",             80 },
+        { "mono",             60 }
+    };
+    for (size_t i = 0; i < sizeof(PREFS) / sizeof(PREFS[0]); i++) {
+        if (ascii_contains_ci(filename, PREFS[i].needle)) {
+            score = PREFS[i].pts;
+            break;
+        }
+    }
+    if (score > 0) {
+        if (ascii_contains_ci(filename, "regular")) score += 10;
+        if (ascii_contains_ci(filename, "bold") || ascii_contains_ci(filename, "light") ||
+            ascii_contains_ci(filename, "thin")) {
+            score -= 5;
+        }
+    }
+    return score;
+}
+
+static void scan_font_dir(const char *dir, int depth, FontSearchState *st) {
+    if (!dir || !dir[0] || depth < 0) return;
+
+#ifdef _WIN32
+    char pattern[1024];
+    snprintf(pattern, sizeof(pattern), "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        char full[1024];
+        snprintf(full, sizeof(full), "%s\\%s", dir, fd.cFileName);
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (depth > 0) scan_font_dir(full, depth - 1, st);
+            continue;
+        }
+        int sc = score_font_candidate(fd.cFileName, st->query);
+        if (sc > st->best_score && file_exists_readable(full)) {
+            st->best_score = sc;
+            snprintf(st->best_path, sizeof(st->best_path), "%s", full);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+        struct stat sb;
+        if (stat(full, &sb) != 0) continue;
+        if (S_ISDIR(sb.st_mode)) {
+            if (depth > 0) scan_font_dir(full, depth - 1, st);
+            continue;
+        }
+        if (!S_ISREG(sb.st_mode)) continue;
+        int sc = score_font_candidate(ent->d_name, st->query);
+        if (sc > st->best_score && file_exists_readable(full)) {
+            st->best_score = sc;
+            snprintf(st->best_path, sizeof(st->best_path), "%s", full);
+        }
+    }
+    closedir(d);
+#endif
+}
+
+static bool resolve_font_fs(const char *query, char *out_path, size_t path_cap,
+                            char *out_family, size_t fam_cap) {
+    FontSearchState st;
+    memset(&st, 0, sizeof(st));
+    st.query = query;
+    st.best_score = -1;
+
+#ifdef _WIN32
+    const char *windir = getenv("WINDIR");
+    const char *localapp = getenv("LOCALAPPDATA");
+    char buf[1024];
+    if (windir && windir[0]) {
+        snprintf(buf, sizeof(buf), "%s\\Fonts", windir);
+        scan_font_dir(buf, 1, &st);
+    }
+    if (localapp && localapp[0]) {
+        snprintf(buf, sizeof(buf), "%s\\Microsoft\\Windows\\Fonts", localapp);
+        scan_font_dir(buf, 2, &st);
+    }
+#elif defined(__APPLE__)
+    scan_font_dir("/System/Library/Fonts", 2, &st);
+    scan_font_dir("/Library/Fonts", 2, &st);
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%s/Library/Fonts", home);
+        scan_font_dir(buf, 2, &st);
+    }
+#else
+    scan_font_dir("/usr/share/fonts", 3, &st);
+    scan_font_dir("/usr/local/share/fonts", 3, &st);
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%s/.local/share/fonts", home);
+        scan_font_dir(buf, 3, &st);
+        snprintf(buf, sizeof(buf), "%s/.fonts", home);
+        scan_font_dir(buf, 3, &st);
+    }
+#endif
+
+    if (st.best_score < 0 || !st.best_path[0]) return false;
+    copy_str_trunc(out_path, path_cap, st.best_path);
+    extract_font_stem(st.best_path, out_family, fam_cap);
+    return true;
+}
+#endif
 
 static bool resolve_font(const char *requested, char *out_path, size_t path_cap,
                          char *out_family, size_t fam_cap) {
@@ -52,12 +282,19 @@ static bool resolve_font(const char *requested, char *out_path, size_t path_cap,
             snprintf(out_family, fam_cap, "%s", requested);
             return true;
         }
+#ifdef MA_HAS_FONTCONFIG
         if (resolve_font_fc(requested, out_path, path_cap, out_family, fam_cap)) {
             return true;
         }
+#else
+        if (resolve_font_fs(requested, out_path, path_cap, out_family, fam_cap)) {
+            return true;
+        }
+#endif
         return false;
     }
 
+#ifdef MA_HAS_FONTCONFIG
     static const char *CANDIDATES[] = {
         "JetBrains Mono",
         "Hack",
@@ -73,6 +310,9 @@ static bool resolve_font(const char *requested, char *out_path, size_t path_cap,
         }
     }
     return false;
+#else
+    return resolve_font_fs(NULL, out_path, path_cap, out_family, fam_cap);
+#endif
 }
 
 /* Precompute 12 staggered Gaussian sub-cell zone kernels (3 cols x 4 rows) */
@@ -218,7 +458,9 @@ MaError ma_font_build_atlas(const MaConfig *cfg, int target_px_size,
     }
     memset(out, 0, sizeof(*out));
 
+#ifdef MA_HAS_FONTCONFIG
     if (!FcInit()) return MA_ERR_FONT;
+#endif
     if (!resolve_font(cfg->font_name, out->font_path, sizeof(out->font_path),
                       out->family_name, sizeof(out->family_name))) {
         return MA_ERR_FONT;

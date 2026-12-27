@@ -1,21 +1,39 @@
+#ifndef _WIN32
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #endif
 #include "monoascii.h"
 #include "ma_internal.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
+
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#include <stddef.h>
+typedef ptrdiff_t ma_ssize_t;
+#define ma_unlink _unlink
+#define ma_strtok strtok_s
+#define ma_stat _stat
+#define ma_stat_t struct _stat
+#else
+#include <fcntl.h>
+#include <signal.h>
+#include <strings.h>
 #include <sys/wait.h>
 #include <unistd.h>
+typedef ssize_t ma_ssize_t;
+#define ma_unlink unlink
+#define ma_strtok strtok_r
+#define ma_stat stat
+#define ma_stat_t struct stat
+#endif
 
 typedef struct {
     int src_w;
@@ -39,6 +57,62 @@ static double parse_ratio(const char *s) {
     return (v > 0.0) ? v : 0.0;
 }
 
+#ifdef _WIN32
+static bool write_all(FILE *fp, const uint8_t *buf, size_t n) {
+    return fwrite(buf, 1, n, fp) == n;
+}
+
+static ma_ssize_t read_all(FILE *fp, uint8_t *buf, size_t n) {
+    size_t got = fread(buf, 1, n, fp);
+    if (got < n && ferror(fp)) return -1;
+    return (ma_ssize_t)got;
+}
+
+static bool win_append_cmd_arg(char *dst, size_t cap, size_t *pos, const char *arg) {
+    if (*pos > 0) {
+        if (*pos + 1 >= cap) return false;
+        dst[(*pos)++] = ' ';
+    }
+    bool need_quote = (arg[0] == '\0');
+    for (const char *p = arg; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '"' || *p == '&' || *p == '|' ||
+            *p == '<' || *p == '>' || *p == '^' || *p == '(' || *p == ')') {
+            need_quote = true;
+            break;
+        }
+    }
+    if (!need_quote) {
+        size_t n = strlen(arg);
+        if (*pos + n >= cap) return false;
+        memcpy(dst + *pos, arg, n);
+        *pos += n;
+        dst[*pos] = '\0';
+        return true;
+    }
+    if (*pos + 1 >= cap) return false;
+    dst[(*pos)++] = '"';
+    for (const char *p = arg; *p; p++) {
+        if (*p == '"') {
+            if (*pos + 2 >= cap) return false;
+            dst[(*pos)++] = '\\';
+            dst[(*pos)++] = '"';
+        } else {
+            if (*pos + 1 >= cap) return false;
+            dst[(*pos)++] = *p;
+        }
+    }
+    if (*pos + 1 >= cap) return false;
+    dst[(*pos)++] = '"';
+    dst[*pos] = '\0';
+    return true;
+}
+
+typedef FILE *MaPipeHandle;
+#define MA_PIPE_INVALID NULL
+#define ma_pipe_valid(h) ((h) != NULL)
+#define ma_sig_save() do { } while (0)
+#define ma_sig_restore() do { } while (0)
+#else
 static bool write_all(int fd, const uint8_t *buf, size_t n) {
     size_t off = 0;
     while (off < n) {
@@ -52,7 +126,7 @@ static bool write_all(int fd, const uint8_t *buf, size_t n) {
     return true;
 }
 
-static ssize_t read_all(int fd, uint8_t *buf, size_t n) {
+static ma_ssize_t read_all(int fd, uint8_t *buf, size_t n) {
     size_t off = 0;
     while (off < n) {
         ssize_t r = read(fd, buf + off, n - off);
@@ -63,7 +137,7 @@ static ssize_t read_all(int fd, uint8_t *buf, size_t n) {
         if (r == 0) break;
         off += (size_t)r;
     }
-    return (ssize_t)off;
+    return (ma_ssize_t)off;
 }
 
 static void enlarge_pipe(int fd) {
@@ -74,11 +148,44 @@ static void enlarge_pipe(int fd) {
 #endif
 }
 
+typedef int MaPipeHandle;
+#define MA_PIPE_INVALID (-1)
+#define ma_pipe_valid(h) ((h) >= 0)
+#define ma_sig_save() sigaction(SIGPIPE, &ign_sa, &old_sa)
+#define ma_sig_restore() sigaction(SIGPIPE, &old_sa, NULL)
+#endif
+
 static MaError probe_video(const char *in_path, VideoProbe *vp) {
     memset(vp, 0, sizeof(*vp));
     snprintf(vp->r_fps, sizeof(vp->r_fps), "30/1");
     snprintf(vp->avg_fps, sizeof(vp->avg_fps), "30/1");
 
+    char buf[8192];
+    size_t len = 0;
+
+#ifdef _WIN32
+    char cmd[2048];
+    size_t pos = 0;
+    cmd[0] = '\0';
+    if (!win_append_cmd_arg(cmd, sizeof(cmd), &pos, "ffprobe") ||
+        !win_append_cmd_arg(cmd, sizeof(cmd), &pos, "-v") ||
+        !win_append_cmd_arg(cmd, sizeof(cmd), &pos, "error") ||
+        !win_append_cmd_arg(cmd, sizeof(cmd), &pos, "-show_entries") ||
+        !win_append_cmd_arg(cmd, sizeof(cmd), &pos,
+            "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration,color_range") ||
+        !win_append_cmd_arg(cmd, sizeof(cmd), &pos, "-of") ||
+        !win_append_cmd_arg(cmd, sizeof(cmd), &pos, "default=noprint_wrappers=1") ||
+        !win_append_cmd_arg(cmd, sizeof(cmd), &pos, in_path)) {
+        return MA_ERR_ARG;
+    }
+    FILE *fp = _popen(cmd, "rb");
+    if (!fp) return MA_ERR_IO;
+    len = fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[len] = '\0';
+    if (_pclose(fp) != 0) {
+        return MA_ERR_IO;
+    }
+#else
     int pfd[2];
     if (pipe(pfd) != 0) return MA_ERR_IO;
 
@@ -110,8 +217,6 @@ static MaError probe_video(const char *in_path, VideoProbe *vp) {
     }
 
     close(pfd[1]);
-    char buf[8192];
-    size_t len = 0;
     for (;;) {
         if (len + 1 >= sizeof(buf)) break;
         ssize_t r = read(pfd[0], buf + len, sizeof(buf) - 1 - len);
@@ -129,12 +234,13 @@ static MaError probe_video(const char *in_path, VideoProbe *vp) {
     if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         return MA_ERR_IO;
     }
+#endif
 
     /* Parse stream blocks separated by codec_type= */
     bool in_video = false;
     bool got_video = false;
     char *save = NULL;
-    for (char *line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+    for (char *line = ma_strtok(buf, "\r\n", &save); line; line = ma_strtok(NULL, "\r\n", &save)) {
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = '\0';
@@ -196,41 +302,41 @@ static void resolve_video_focus(const MaConfig *cfg, float *fx, float *fy) {
 
 /* Async double-buffered decoder reader & encoder writer threads */
 typedef struct {
-    int fd;
+    MaPipeHandle fd;
     size_t frame_bytes;
     uint8_t *buf[2];
-    ssize_t bytes_read[2];
+    ma_ssize_t bytes_read[2];
     bool eof[2];
     bool ready[2];
     bool stop;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    pthread_t th;
+    ma_mutex_t mu;
+    ma_cond_t cv;
+    ma_thread_t th;
 } AsyncReader;
 
 static void *reader_thread(void *arg) {
     AsyncReader *ar = (AsyncReader *)arg;
     int slot = 0;
     for (;;) {
-        pthread_mutex_lock(&ar->mu);
+        ma_mutex_lock(&ar->mu);
         while (!ar->stop && ar->ready[slot]) {
-            pthread_cond_wait(&ar->cv, &ar->mu);
+            ma_cond_wait(&ar->cv, &ar->mu);
         }
         if (ar->stop) {
-            pthread_mutex_unlock(&ar->mu);
+            ma_mutex_unlock(&ar->mu);
             break;
         }
-        pthread_mutex_unlock(&ar->mu);
+        ma_mutex_unlock(&ar->mu);
 
-        ssize_t n = read_all(ar->fd, ar->buf[slot], ar->frame_bytes);
+        ma_ssize_t n = read_all(ar->fd, ar->buf[slot], ar->frame_bytes);
         bool is_eof = (n <= 0 || (size_t)n < ar->frame_bytes);
 
-        pthread_mutex_lock(&ar->mu);
+        ma_mutex_lock(&ar->mu);
         ar->bytes_read[slot] = n;
         ar->eof[slot] = is_eof;
         ar->ready[slot] = true;
-        pthread_cond_signal(&ar->cv);
-        pthread_mutex_unlock(&ar->mu);
+        ma_cond_signal(&ar->cv);
+        ma_mutex_unlock(&ar->mu);
 
         if (is_eof) break;
         slot ^= 1;
@@ -239,48 +345,49 @@ static void *reader_thread(void *arg) {
 }
 
 typedef struct {
-    int fd;
+    MaPipeHandle fd;
     size_t frame_bytes;
     uint8_t *buf[2];
     bool pending[2];
     int write_idx;
     bool stop;
     bool err;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    pthread_t th;
+    ma_mutex_t mu;
+    ma_cond_t cv;
+    ma_thread_t th;
 } AsyncWriter;
 
 static void *writer_thread(void *arg) {
     AsyncWriter *aw = (AsyncWriter *)arg;
     int slot = 0;
     for (;;) {
-        pthread_mutex_lock(&aw->mu);
+        ma_mutex_lock(&aw->mu);
         while (!aw->pending[slot] && !aw->stop) {
-            pthread_cond_wait(&aw->cv, &aw->mu);
+            ma_cond_wait(&aw->cv, &aw->mu);
         }
         if (!aw->pending[slot] && aw->stop) {
-            pthread_mutex_unlock(&aw->mu);
+            ma_mutex_unlock(&aw->mu);
             break;
         }
-        pthread_mutex_unlock(&aw->mu);
+        ma_mutex_unlock(&aw->mu);
 
         if (!aw->err && !write_all(aw->fd, aw->buf[slot], aw->frame_bytes)) {
-            pthread_mutex_lock(&aw->mu);
+            ma_mutex_lock(&aw->mu);
             aw->err = true;
-            pthread_mutex_unlock(&aw->mu);
+            ma_mutex_unlock(&aw->mu);
         }
 
-        pthread_mutex_lock(&aw->mu);
+        ma_mutex_lock(&aw->mu);
         aw->pending[slot] = false;
-        pthread_cond_signal(&aw->cv);
-        pthread_mutex_unlock(&aw->mu);
+        ma_cond_signal(&aw->cv);
+        ma_mutex_unlock(&aw->mu);
 
         slot ^= 1;
     }
     return NULL;
 }
 
+#ifndef _WIN32
 static void print_log_tail(const char *path, const char *label) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return;
@@ -292,21 +399,24 @@ static void print_log_tail(const char *path, const char *label) {
         fprintf(stderr, "%s stderr:\n%s\n", label, tmp);
     }
 }
+#endif
 
 MaError ma_process_video(const char *in_path, const char *out_path,
                          const MaConfig *cfg, MaStats *stats) {
     if (!in_path || !out_path || !cfg) return MA_ERR_ARG;
 
     double t_start = ma_now_ms();
+#ifndef _WIN32
     struct sigaction old_sa, ign_sa;
     memset(&ign_sa, 0, sizeof(ign_sa));
     ign_sa.sa_handler = SIG_IGN;
-    sigaction(SIGPIPE, &ign_sa, &old_sa);
+#endif
+    ma_sig_save();
 
     VideoProbe vp;
     MaError err = probe_video(in_path, &vp);
     if (err != MA_OK) {
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return err;
     }
 
@@ -321,14 +431,14 @@ MaError ma_process_video(const char *in_path, const char *out_path,
     out_w &= ~1;
     out_h &= ~1;
     if (out_w < 64 || out_h < 64) {
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return MA_ERR_ARG;
     }
 
     int charset_cnt = 0;
     uint32_t *cps = ma_build_charset(cfg->charset, cfg->custom_chars, &charset_cnt);
     if (!cps) {
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return MA_ERR_MEM;
     }
 
@@ -337,7 +447,7 @@ MaError ma_process_video(const char *in_path, const char *out_path,
     if (cfg->cols > 0) {
         MaFontAtlas probe = {0};
         err = ma_font_build_atlas(cfg, 20, cps, charset_cnt, &probe);
-        if (err != MA_OK) { free(cps); sigaction(SIGPIPE, &old_sa, NULL); return err; }
+        if (err != MA_OK) { free(cps); ma_sig_restore(); return err; }
         double cw_ratio = (double)probe.cell_w / 20.0;
         ma_font_atlas_free(&probe);
         px_size = (int)round(((double)out_w / (double)cfg->cols) / cw_ratio);
@@ -348,7 +458,7 @@ MaError ma_process_video(const char *in_path, const char *out_path,
     err = ma_font_build_atlas(cfg, px_size, cps, charset_cnt, &atlas);
     free(cps);
     if (err != MA_OK) {
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return err;
     }
 
@@ -356,7 +466,7 @@ MaError ma_process_video(const char *in_path, const char *out_path,
     int rows = out_h / atlas.cell_h;
     if (cols < 4 || rows < 4) {
         ma_font_atlas_free(&atlas);
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return MA_ERR_ARG;
     }
     int grid_w = cols * atlas.cell_w;
@@ -427,14 +537,151 @@ MaError ma_process_video(const char *in_path, const char *out_path,
         ma_video_state_free(&vs);
         ma_pool_destroy(pool);
         ma_font_atlas_free(&atlas);
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return (err != MA_OK) ? err : MA_ERR_MEM;
     }
 
     size_t in_frame_bytes = (size_t)pipe_w * (size_t)pipe_h * 3 / 2;
     size_t out_frame_bytes = (size_t)out_w * (size_t)out_h * (vs.out_is_gray ? 1 : 3);
 
+    char size_str[32], crf_str[16];
+    snprintf(size_str, sizeof(size_str), "%dx%d", out_w, out_h);
+    int crf = (cfg->video_crf >= 0 && cfg->video_crf <= 51) ? cfg->video_crf : 31;
+    snprintf(crf_str, sizeof(crf_str), "%d", crf);
+    const char *vcodec = (cfg->video_codec && cfg->video_codec[0]) ? cfg->video_codec : "libx264";
+    const char *vpreset = (cfg->video_preset && cfg->video_preset[0]) ? cfg->video_preset : "fast";
+    const char *vpixfmt = (cfg->video_pix_fmt && cfg->video_pix_fmt[0]) ? cfg->video_pix_fmt : "yuv420p";
+    if (strcmp(vpixfmt, "yuv420p") != 0 && strcmp(vpixfmt, "yuv444p") != 0) {
+        ma_video_state_free(&vs);
+        ma_pool_destroy(pool);
+        ma_font_atlas_free(&atlas);
+        ma_sig_restore();
+        return MA_ERR_ARG;
+    }
+    bool is_x264 = (strcmp(vcodec, "libx264") == 0);
+    bool is_x265 = (strcmp(vcodec, "libx265") == 0);
+    bool is_vaapi = (strstr(vcodec, "_vaapi") != NULL);
+    if (is_vaapi && strcmp(vpixfmt, "yuv444p") == 0) {
+        fprintf(stderr, "error: --pix-fmt yuv444p is incompatible with VAAPI codec '%s'\n", vcodec);
+        ma_video_state_free(&vs);
+        ma_pool_destroy(pool);
+        ma_font_atlas_free(&atlas);
+        ma_sig_restore();
+        return MA_ERR_ARG;
+    }
+
+    MaOutputFormat fmt = cfg->out_format;
+    if (fmt == MA_OUT_AUTO) fmt = ma_infer_format(out_path);
+    bool keep_audio = vp.has_audio && !cfg->no_audio && (fmt != MA_OUT_WEBM);
+
     char dec_err_log[256], enc_err_log[256];
+#ifdef _WIN32
+    const char *tmpdir = getenv("TEMP");
+    if (!tmpdir || !tmpdir[0]) tmpdir = getenv("TMP");
+    if (!tmpdir || !tmpdir[0]) tmpdir = ".";
+    snprintf(dec_err_log, sizeof(dec_err_log), "%s\\monoascii_dec_%d.log", tmpdir, (int)_getpid());
+    snprintf(enc_err_log, sizeof(enc_err_log), "%s\\monoascii_enc_%d.log", tmpdir, (int)_getpid());
+
+    char dec_cmd[4096], enc_cmd[4096];
+    size_t dpos = 0, epos = 0;
+    dec_cmd[0] = '\0';
+    enc_cmd[0] = '\0';
+    bool cmd_ok =
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "ffmpeg") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "-hide_banner") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "-v") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "error") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "-i") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, in_path) &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "-vf") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, vf_in) &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "-f") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "rawvideo") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "-pix_fmt") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "yuv420p") &&
+        win_append_cmd_arg(dec_cmd, sizeof(dec_cmd), &dpos, "-");
+
+    cmd_ok = cmd_ok &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "ffmpeg") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-y") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-hide_banner") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-v") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "error") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-f") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "rawvideo") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-pix_fmt") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, vs.out_is_gray ? "gray" : "rgb24") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-s") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, size_str) &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-r") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, vp.r_fps) &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-i") &&
+        win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-");
+    if (cmd_ok && keep_audio) {
+        cmd_ok =
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-i") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, in_path) &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-map") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "0:v:0") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-map") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "1:a:0?") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-c:a") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "copy");
+    } else if (cmd_ok) {
+        cmd_ok = win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-an");
+    }
+    if (cmd_ok) {
+        cmd_ok =
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-c:v") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, vcodec);
+    }
+    if (cmd_ok && (is_x264 || is_x265)) {
+        cmd_ok =
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-preset") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, vpreset) &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-crf") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, crf_str);
+    }
+    if (cmd_ok && is_x264) {
+        cmd_ok =
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-x264-params") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos,
+                "deblock=-1,-1:aq-mode=2:bframes=8:ref=3:psy-rd=0.4,0.0");
+    } else if (cmd_ok && is_x265) {
+        cmd_ok =
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-tag:v") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "hvc1");
+    }
+    if (cmd_ok) {
+        cmd_ok =
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-pix_fmt") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, vpixfmt);
+    }
+    if (cmd_ok && (fmt == MA_OUT_MP4 || fmt == MA_OUT_MOV)) {
+        cmd_ok =
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "-movflags") &&
+            win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, "+faststart");
+    }
+    if (cmd_ok) {
+        cmd_ok = win_append_cmd_arg(enc_cmd, sizeof(enc_cmd), &epos, out_path);
+    }
+
+    MaPipeHandle dec_in = MA_PIPE_INVALID;
+    MaPipeHandle enc_out = MA_PIPE_INVALID;
+    if (cmd_ok) {
+        dec_in = _popen(dec_cmd, "rb");
+        enc_out = _popen(enc_cmd, "wb");
+    }
+    if (!ma_pipe_valid(dec_in) || !ma_pipe_valid(enc_out)) {
+        if (ma_pipe_valid(dec_in)) _pclose(dec_in);
+        if (ma_pipe_valid(enc_out)) _pclose(enc_out);
+        ma_video_state_free(&vs);
+        ma_pool_destroy(pool);
+        ma_font_atlas_free(&atlas);
+        ma_sig_restore();
+        return MA_ERR_IO;
+    }
+#else
     snprintf(dec_err_log, sizeof(dec_err_log), "/tmp/monoascii_dec_%d.log", (int)getpid());
     snprintf(enc_err_log, sizeof(enc_err_log), "/tmp/monoascii_enc_%d.log", (int)getpid());
 
@@ -446,7 +693,7 @@ MaError ma_process_video(const char *in_path, const char *out_path,
         ma_video_state_free(&vs);
         ma_pool_destroy(pool);
         ma_font_atlas_free(&atlas);
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return MA_ERR_IO;
     }
     enlarge_pipe(dec_pipe[0]);
@@ -471,30 +718,6 @@ MaError ma_process_video(const char *in_path, const char *out_path,
         execvp("ffmpeg", argv);
         _exit(127);
     }
-
-    char size_str[32], crf_str[16];
-    snprintf(size_str, sizeof(size_str), "%dx%d", out_w, out_h);
-    int crf = (cfg->video_crf >= 0 && cfg->video_crf <= 51) ? cfg->video_crf : 31;
-    snprintf(crf_str, sizeof(crf_str), "%d", crf);
-    const char *vcodec = (cfg->video_codec && cfg->video_codec[0]) ? cfg->video_codec : "libx264";
-    const char *vpreset = (cfg->video_preset && cfg->video_preset[0]) ? cfg->video_preset : "fast";
-    const char *vpixfmt = (cfg->video_pix_fmt && cfg->video_pix_fmt[0]) ? cfg->video_pix_fmt : "yuv420p";
-    if (strcmp(vpixfmt, "yuv420p") != 0 && strcmp(vpixfmt, "yuv444p") != 0) {
-        sigaction(SIGPIPE, &old_sa, NULL);
-        return MA_ERR_ARG;
-    }
-    bool is_x264 = (strcmp(vcodec, "libx264") == 0);
-    bool is_x265 = (strcmp(vcodec, "libx265") == 0);
-    bool is_vaapi = (strstr(vcodec, "_vaapi") != NULL);
-    if (is_vaapi && strcmp(vpixfmt, "yuv444p") == 0) {
-        fprintf(stderr, "error: --pix-fmt yuv444p is incompatible with VAAPI codec '%s'\n", vcodec);
-        sigaction(SIGPIPE, &old_sa, NULL);
-        return MA_ERR_ARG;
-    }
-
-    MaOutputFormat fmt = cfg->out_format;
-    if (fmt == MA_OUT_AUTO) fmt = ma_infer_format(out_path);
-    bool keep_audio = vp.has_audio && !cfg->no_audio && (fmt != MA_OUT_WEBM);
 
     pid_t enc_pid = fork();
     if (enc_pid == 0) {
@@ -584,40 +807,53 @@ MaError ma_process_video(const char *in_path, const char *out_path,
         close(enc_pipe[1]);
         if (dec_pid > 0) waitpid(dec_pid, NULL, 0);
         if (enc_pid > 0) waitpid(enc_pid, NULL, 0);
-        unlink(dec_err_log);
-        unlink(enc_err_log);
+        ma_unlink(dec_err_log);
+        ma_unlink(enc_err_log);
         ma_video_state_free(&vs);
         ma_pool_destroy(pool);
         ma_font_atlas_free(&atlas);
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return MA_ERR_IO;
     }
 
-    AsyncReader ar = { .fd = dec_pipe[0], .frame_bytes = in_frame_bytes };
-    AsyncWriter aw = { .fd = enc_pipe[1], .frame_bytes = out_frame_bytes };
+    MaPipeHandle dec_in = dec_pipe[0];
+    MaPipeHandle enc_out = enc_pipe[1];
+#endif
+
+    AsyncReader ar = { .fd = dec_in, .frame_bytes = in_frame_bytes };
+    AsyncWriter aw = { .fd = enc_out, .frame_bytes = out_frame_bytes };
     ar.buf[0] = malloc(in_frame_bytes);
     ar.buf[1] = malloc(in_frame_bytes);
     aw.buf[0] = malloc(out_frame_bytes);
     aw.buf[1] = malloc(out_frame_bytes);
-    pthread_mutex_init(&ar.mu, NULL);
-    pthread_cond_init(&ar.cv, NULL);
-    pthread_mutex_init(&aw.mu, NULL);
-    pthread_cond_init(&aw.cv, NULL);
+    ma_mutex_init(&ar.mu);
+    ma_cond_init(&ar.cv);
+    ma_mutex_init(&aw.mu);
+    ma_cond_init(&aw.cv);
 
     if (!ar.buf[0] || !ar.buf[1] || !aw.buf[0] || !aw.buf[1]) {
         free(ar.buf[0]); free(ar.buf[1]); free(aw.buf[0]); free(aw.buf[1]);
+        ma_mutex_destroy(&ar.mu);
+        ma_cond_destroy(&ar.cv);
+        ma_mutex_destroy(&aw.mu);
+        ma_cond_destroy(&aw.cv);
+#ifdef _WIN32
+        _pclose(dec_in);
+        _pclose(enc_out);
+#else
         close(dec_pipe[0]); close(enc_pipe[1]);
         waitpid(dec_pid, NULL, 0); waitpid(enc_pid, NULL, 0);
-        unlink(dec_err_log); unlink(enc_err_log);
+#endif
+        ma_unlink(dec_err_log); ma_unlink(enc_err_log);
         ma_video_state_free(&vs);
         ma_pool_destroy(pool);
         ma_font_atlas_free(&atlas);
-        sigaction(SIGPIPE, &old_sa, NULL);
+        ma_sig_restore();
         return MA_ERR_MEM;
     }
 
-    pthread_create(&ar.th, NULL, reader_thread, &ar);
-    pthread_create(&aw.th, NULL, writer_thread, &aw);
+    ma_thread_create(&ar.th, reader_thread, &ar);
+    ma_thread_create(&aw.th, writer_thread, &aw);
 
     int frames = 0;
     const char *prog_env = getenv("MA_PROGRESS");
@@ -631,13 +867,13 @@ MaError ma_process_video(const char *in_path, const char *out_path,
 
     for (;;) {
         double t0 = ma_now_ms();
-        pthread_mutex_lock(&ar.mu);
+        ma_mutex_lock(&ar.mu);
         while (!ar.ready[rslot]) {
-            pthread_cond_wait(&ar.cv, &ar.mu);
+            ma_cond_wait(&ar.cv, &ar.mu);
         }
         bool is_eof = ar.eof[rslot];
-        ssize_t nread = ar.bytes_read[rslot];
-        pthread_mutex_unlock(&ar.mu);
+        ma_ssize_t nread = ar.bytes_read[rslot];
+        ma_mutex_unlock(&ar.mu);
         double t1 = ma_now_ms();
         sum_wait_dec += (t1 - t0);
 
@@ -653,10 +889,10 @@ MaError ma_process_video(const char *in_path, const char *out_path,
         double tyuv = ma_now_ms();
         vs.prof_yuv_ms += (tyuv - t1);
 
-        pthread_mutex_lock(&ar.mu);
+        ma_mutex_lock(&ar.mu);
         ar.ready[rslot] = false;
-        pthread_cond_signal(&ar.cv);
-        pthread_mutex_unlock(&ar.mu);
+        ma_cond_signal(&ar.cv);
+        ma_mutex_unlock(&ar.mu);
         rslot ^= 1;
 
         MaWorkField wf = {0};
@@ -679,22 +915,22 @@ MaError ma_process_video(const char *in_path, const char *out_path,
         sum_render += (t4 - t3);
         if (err != MA_OK) break;
 
-        pthread_mutex_lock(&aw.mu);
+        ma_mutex_lock(&aw.mu);
         while (aw.pending[wslot] && !aw.err) {
-            pthread_cond_wait(&aw.cv, &aw.mu);
+            ma_cond_wait(&aw.cv, &aw.mu);
         }
         bool werr = aw.err;
-        pthread_mutex_unlock(&aw.mu);
+        ma_mutex_unlock(&aw.mu);
         if (werr) {
             err = MA_ERR_IO;
             break;
         }
 
         memcpy(aw.buf[wslot], vs.out_buf, out_frame_bytes);
-        pthread_mutex_lock(&aw.mu);
+        ma_mutex_lock(&aw.mu);
         aw.pending[wslot] = true;
-        pthread_cond_signal(&aw.cv);
-        pthread_mutex_unlock(&aw.mu);
+        ma_cond_signal(&aw.cv);
+        ma_mutex_unlock(&aw.mu);
         double t5 = ma_now_ms();
         sum_wait_enc += (t5 - t4);
 
@@ -710,28 +946,39 @@ MaError ma_process_video(const char *in_path, const char *out_path,
         fflush(stderr);
     }
 
-    pthread_mutex_lock(&ar.mu);
+    ma_mutex_lock(&ar.mu);
     ar.stop = true;
-    pthread_cond_broadcast(&ar.cv);
-    pthread_mutex_unlock(&ar.mu);
-    pthread_join(ar.th, NULL);
-    close(dec_pipe[0]);
+    ma_cond_broadcast(&ar.cv);
+    ma_mutex_unlock(&ar.mu);
+    ma_thread_join(ar.th);
 
-    pthread_mutex_lock(&aw.mu);
+    ma_mutex_lock(&aw.mu);
     aw.stop = true;
-    pthread_cond_broadcast(&aw.cv);
-    pthread_mutex_unlock(&aw.mu);
-    pthread_join(aw.th, NULL);
-    close(enc_pipe[1]);
+    ma_cond_broadcast(&aw.cv);
+    ma_mutex_unlock(&aw.mu);
+    ma_thread_join(aw.th);
 
     bool write_failed = aw.err;
 
-    pthread_mutex_destroy(&ar.mu);
-    pthread_cond_destroy(&ar.cv);
-    pthread_mutex_destroy(&aw.mu);
-    pthread_cond_destroy(&aw.cv);
+    ma_mutex_destroy(&ar.mu);
+    ma_cond_destroy(&ar.cv);
+    ma_mutex_destroy(&aw.mu);
+    ma_cond_destroy(&aw.cv);
     free(ar.buf[0]); free(ar.buf[1]);
     free(aw.buf[0]); free(aw.buf[1]);
+
+#ifdef _WIN32
+    int dec_st = _pclose(dec_in);
+    int enc_st = _pclose(enc_out);
+    if (write_failed || enc_st != 0) {
+        if (err == MA_OK) err = MA_ERR_IO;
+    }
+    if (dec_st != 0) {
+        if (err == MA_OK) err = MA_ERR_IO;
+    }
+#else
+    close(dec_pipe[0]);
+    close(enc_pipe[1]);
 
     int dec_st = 0, enc_st = 0;
     waitpid(dec_pid, &dec_st, 0);
@@ -745,10 +992,11 @@ MaError ma_process_video(const char *in_path, const char *out_path,
         print_log_tail(dec_err_log, "ffmpeg decode");
         if (err == MA_OK) err = MA_ERR_IO;
     }
+#endif
     if (frames == 0 && err == MA_OK) err = MA_ERR_FORMAT;
 
-    unlink(dec_err_log);
-    unlink(enc_err_log);
+    ma_unlink(dec_err_log);
+    ma_unlink(enc_err_log);
 
     double total_ms = ma_now_ms() - t_start;
     const char *prof_env = getenv("MA_PROFILE");
@@ -762,9 +1010,9 @@ MaError ma_process_video(const char *in_path, const char *out_path,
                 (unsigned long long)vs.prof_full_resets);
     }
     if (stats) {
-        struct stat st_in = {0}, st_out = {0};
-        stat(in_path, &st_in);
-        stat(out_path, &st_out);
+        ma_stat_t st_in = {0}, st_out = {0};
+        ma_stat(in_path, &st_in);
+        ma_stat(out_path, &st_out);
         stats->src_w = vp.src_w;
         stats->src_h = vp.src_h;
         stats->out_w = out_w;
@@ -791,6 +1039,6 @@ MaError ma_process_video(const char *in_path, const char *out_path,
     ma_video_state_free(&vs);
     ma_pool_destroy(pool);
     ma_font_atlas_free(&atlas);
-    sigaction(SIGPIPE, &old_sa, NULL);
+    ma_sig_restore();
     return err;
 }

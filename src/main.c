@@ -1,13 +1,24 @@
 #include "monoascii.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <direct.h>
+#include <windows.h>
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#else
+#include <dirent.h>
+#include <strings.h>
+#endif
 
 #define MONOASCII_VERSION "0.1.0"
 
@@ -164,8 +175,10 @@ typedef struct {
     char name[256];
     bool is_link;
     bool is_vid;
+#ifndef _WIN32
     dev_t dev;
     ino_t ino;
+#endif
 } BatchEntry;
 
 static int cmp_batch_entry(const void *a, const void *b) {
@@ -176,21 +189,54 @@ static int cmp_batch_entry(const void *a, const void *b) {
 }
 
 static int run_batch(const char *in_dir, const char *out_dir, const MaConfig *cfg) {
+#ifdef _WIN32
+    _mkdir(out_dir);
+#else
     mkdir(out_dir, 0755);
+#endif
+    size_t count = 0, cap = 32;
+    BatchEntry *entries = malloc(cap * sizeof(*entries));
+    if (!entries) return 1;
+
+    int ok_cnt = 0, fail_cnt = 0;
+
+#ifdef _WIN32
+    char pattern[1024];
+    snprintf(pattern, sizeof(pattern), "%s\\*", in_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(entries);
+        fprintf(stderr, "error: cannot open directory '%s'\n", in_dir);
+        return 1;
+    }
+    do {
+        if (fd.cFileName[0] == '.') continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        bool is_vid = ma_is_video_path(fd.cFileName);
+        if (!is_vid && !is_image_ext(fd.cFileName)) continue;
+
+        if (count == cap) {
+            size_t ncap = cap * 2;
+            BatchEntry *tmp = realloc(entries, ncap * sizeof(*entries));
+            if (!tmp) break;
+            entries = tmp;
+            cap = ncap;
+        }
+        BatchEntry *be = &entries[count++];
+        snprintf(be->name, sizeof(be->name), "%s", fd.cFileName);
+        be->is_link = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        be->is_vid = is_vid;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
     DIR *d = opendir(in_dir);
     if (!d) {
+        free(entries);
         fprintf(stderr, "error: cannot open directory '%s': %s\n", in_dir, strerror(errno));
         return 1;
     }
 
-    size_t count = 0, cap = 32;
-    BatchEntry *entries = malloc(cap * sizeof(*entries));
-    if (!entries) {
-        closedir(d);
-        return 1;
-    }
-
-    int ok_cnt = 0, fail_cnt = 0;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
@@ -223,10 +269,12 @@ static int run_batch(const char *in_dir, const char *out_dir, const MaConfig *cf
         be->ino = st.st_ino;
     }
     closedir(d);
+#endif
 
     qsort(entries, count, sizeof(*entries), cmp_batch_entry);
 
     for (size_t i = 0; i < count; i++) {
+#ifndef _WIN32
         bool dup = false;
         for (size_t j = 0; j < i; j++) {
             if (entries[j].dev == entries[i].dev && entries[j].ino == entries[i].ino) {
@@ -235,6 +283,7 @@ static int run_batch(const char *in_dir, const char *out_dir, const MaConfig *cf
             }
         }
         if (dup) continue;
+#endif
 
         char in_path[1024], out_path[1024], out_name[512];
         snprintf(in_path, sizeof(in_path), "%s/%s", in_dir, entries[i].name);

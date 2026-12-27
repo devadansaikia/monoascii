@@ -2,8 +2,128 @@
 #define MA_INTERNAL_H
 
 #include "monoascii.h"
+#include <stddef.h>
+#include <stdlib.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
+typedef HANDLE ma_thread_t;
+typedef CRITICAL_SECTION ma_mutex_t;
+typedef CONDITION_VARIABLE ma_cond_t;
+typedef long ma_atomic_int;
+
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+} MaWinThreadStart;
+
+static DWORD WINAPI ma_win_thread_trampoline(LPVOID lp) {
+    MaWinThreadStart *st = (MaWinThreadStart *)lp;
+    void *(*fn)(void *) = st->fn;
+    void *arg = st->arg;
+    free(st);
+    (void)fn(arg);
+    return 0;
+}
+
+static inline int ma_thread_create(ma_thread_t *t, void *(*fn)(void *), void *arg) {
+    MaWinThreadStart *st = (MaWinThreadStart *)malloc(sizeof(*st));
+    if (!st) return -1;
+    st->fn = fn;
+    st->arg = arg;
+    HANDLE h = CreateThread(NULL, 0, ma_win_thread_trampoline, st, 0, NULL);
+    if (!h) {
+        free(st);
+        return -1;
+    }
+    *t = h;
+    return 0;
+}
+
+static inline void ma_thread_join(ma_thread_t t) {
+    if (t) {
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+}
+
+static inline void ma_mutex_init(ma_mutex_t *m) { InitializeCriticalSection(m); }
+static inline void ma_mutex_destroy(ma_mutex_t *m) { DeleteCriticalSection(m); }
+static inline void ma_mutex_lock(ma_mutex_t *m) { EnterCriticalSection(m); }
+static inline void ma_mutex_unlock(ma_mutex_t *m) { LeaveCriticalSection(m); }
+
+static inline void ma_cond_init(ma_cond_t *c) { InitializeConditionVariable(c); }
+static inline void ma_cond_destroy(ma_cond_t *c) { (void)c; }
+static inline void ma_cond_wait(ma_cond_t *c, ma_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
+static inline void ma_cond_signal(ma_cond_t *c) { WakeConditionVariable(c); }
+static inline void ma_cond_broadcast(ma_cond_t *c) { WakeAllConditionVariable(c); }
+
+static inline int ma_atomic_fetch_add(volatile ma_atomic_int *ptr, int val) {
+    return (int)InterlockedExchangeAdd(ptr, (long)val);
+}
+
+static inline void ma_atomic_store_release(volatile ma_atomic_int *ptr, int val) {
+    (void)InterlockedExchange(ptr, (long)val);
+}
+
+static inline double ma_now_ms(void) {
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER counter;
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    QueryPerformanceCounter(&counter);
+    return (freq.QuadPart > 0) ? ((double)counter.QuadPart * 1000.0 / (double)freq.QuadPart) : 0.0;
+}
+#else
 #include <pthread.h>
 #include <time.h>
+
+typedef pthread_t ma_thread_t;
+typedef pthread_mutex_t ma_mutex_t;
+typedef pthread_cond_t ma_cond_t;
+typedef int ma_atomic_int;
+
+static inline int ma_thread_create(ma_thread_t *t, void *(*fn)(void *), void *arg) {
+    return pthread_create(t, NULL, fn, arg);
+}
+
+static inline void ma_thread_join(ma_thread_t t) {
+    pthread_join(t, NULL);
+}
+
+static inline void ma_mutex_init(ma_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void ma_mutex_destroy(ma_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void ma_mutex_lock(ma_mutex_t *m) { pthread_mutex_lock(m); }
+static inline void ma_mutex_unlock(ma_mutex_t *m) { pthread_mutex_unlock(m); }
+
+static inline void ma_cond_init(ma_cond_t *c) { pthread_cond_init(c, NULL); }
+static inline void ma_cond_destroy(ma_cond_t *c) { pthread_cond_destroy(c); }
+static inline void ma_cond_wait(ma_cond_t *c, ma_mutex_t *m) { pthread_cond_wait(c, m); }
+static inline void ma_cond_signal(ma_cond_t *c) { pthread_cond_signal(c); }
+static inline void ma_cond_broadcast(ma_cond_t *c) { pthread_cond_broadcast(c); }
+
+static inline int ma_atomic_fetch_add(volatile ma_atomic_int *ptr, int val) {
+    return __atomic_fetch_add(ptr, val, __ATOMIC_RELAXED);
+}
+
+static inline void ma_atomic_store_release(volatile ma_atomic_int *ptr, int val) {
+    __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+}
+
+static inline double ma_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+#endif
 
 /* Portable x86-64 runtime AVX2+FMA dispatch (zero -mavx2 required in CFLAGS). */
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -20,12 +140,6 @@ static inline bool ma_cpu_avx2_fma(void) {
 #define MA_HAS_RUNTIME_AVX2 0
 static inline bool ma_cpu_avx2_fma(void) { return false; }
 #endif
-
-static inline double ma_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
-}
 
 typedef struct MaWorkerPool MaWorkerPool;
 typedef void (*MaWorkFn)(void *ctx, int start, int end, int tid);

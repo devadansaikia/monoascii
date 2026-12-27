@@ -1,7 +1,9 @@
 #include "ma_internal.h"
 
 #include <stdlib.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 typedef struct {
     MaWorkerPool *pool;
@@ -10,12 +12,12 @@ typedef struct {
 
 struct MaWorkerPool {
     int nthreads;
-    pthread_t *threads;
+    ma_thread_t *threads;
     WorkerArg *args;
 
-    pthread_mutex_t mu;
-    pthread_cond_t cv_work;
-    pthread_cond_t cv_done;
+    ma_mutex_t mu;
+    ma_cond_t cv_work;
+    ma_cond_t cv_done;
 
     uint64_t gen;
     int pending;
@@ -27,7 +29,7 @@ struct MaWorkerPool {
     int count;
     int chunk;
     char pad_a[64];
-    int next_idx;
+    ma_atomic_int next_idx;
     char pad_b[64];
 };
 
@@ -47,12 +49,12 @@ static void *worker_entry(void *arg) {
     uint64_t seen_gen = 0;
 
     for (;;) {
-        pthread_mutex_lock(&p->mu);
+        ma_mutex_lock(&p->mu);
         while (!p->stop && p->gen == seen_gen) {
-            pthread_cond_wait(&p->cv_work, &p->mu);
+            ma_cond_wait(&p->cv_work, &p->mu);
         }
         if (p->stop) {
-            pthread_mutex_unlock(&p->mu);
+            ma_mutex_unlock(&p->mu);
             break;
         }
         seen_gen = p->gen;
@@ -62,12 +64,12 @@ static void *worker_entry(void *arg) {
         int chunk = p->chunk;
         int nt = p->nthreads;
         bool steal = p->use_steal;
-        pthread_mutex_unlock(&p->mu);
+        ma_mutex_unlock(&p->mu);
 
         if (fn) {
             if (steal) {
                 for (;;) {
-                    int s = __atomic_fetch_add(&p->next_idx, chunk, __ATOMIC_RELAXED);
+                    int s = ma_atomic_fetch_add(&p->next_idx, chunk);
                     if (s >= count) break;
                     int e = s + chunk;
                     if (e > count) e = count;
@@ -80,20 +82,30 @@ static void *worker_entry(void *arg) {
             }
         }
 
-        pthread_mutex_lock(&p->mu);
+        ma_mutex_lock(&p->mu);
         p->pending--;
         if (p->pending == 0) {
-            pthread_cond_signal(&p->cv_done);
+            ma_cond_signal(&p->cv_done);
         }
-        pthread_mutex_unlock(&p->mu);
+        ma_mutex_unlock(&p->mu);
     }
     return NULL;
 }
 
+static int detect_cpu_count(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (si.dwNumberOfProcessors > 0) ? (int)si.dwNumberOfProcessors : 4;
+#else
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    return (cpus > 0) ? (int)cpus : 4;
+#endif
+}
+
 MaWorkerPool *ma_pool_create(int nthreads) {
     if (nthreads <= 0) {
-        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-        nthreads = (cpus > 0) ? (int)cpus : 4;
+        nthreads = detect_cpu_count();
     }
     if (nthreads < 1) nthreads = 1;
     if (nthreads > 32) nthreads = 32;
@@ -101,12 +113,12 @@ MaWorkerPool *ma_pool_create(int nthreads) {
     MaWorkerPool *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->nthreads = nthreads;
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv_work, NULL);
-    pthread_cond_init(&p->cv_done, NULL);
+    ma_mutex_init(&p->mu);
+    ma_cond_init(&p->cv_work);
+    ma_cond_init(&p->cv_done);
 
     if (nthreads > 1) {
-        p->threads = calloc((size_t)(nthreads - 1), sizeof(pthread_t));
+        p->threads = calloc((size_t)(nthreads - 1), sizeof(ma_thread_t));
         p->args = calloc((size_t)(nthreads - 1), sizeof(WorkerArg));
         if (!p->threads || !p->args) {
             free(p->threads);
@@ -119,7 +131,7 @@ MaWorkerPool *ma_pool_create(int nthreads) {
         for (int i = 1; i < nthreads; i++) {
             p->args[i - 1].pool = p;
             p->args[i - 1].tid = i;
-            if (pthread_create(&p->threads[i - 1], NULL, worker_entry, &p->args[i - 1]) != 0) {
+            if (ma_thread_create(&p->threads[i - 1], worker_entry, &p->args[i - 1]) != 0) {
                 p->nthreads = i;
                 break;
             }
@@ -131,19 +143,19 @@ MaWorkerPool *ma_pool_create(int nthreads) {
 void ma_pool_destroy(MaWorkerPool *p) {
     if (!p) return;
     if (p->nthreads > 1 && p->threads) {
-        pthread_mutex_lock(&p->mu);
+        ma_mutex_lock(&p->mu);
         p->stop = true;
-        pthread_cond_broadcast(&p->cv_work);
-        pthread_mutex_unlock(&p->mu);
+        ma_cond_broadcast(&p->cv_work);
+        ma_mutex_unlock(&p->mu);
         for (int i = 1; i < p->nthreads; i++) {
-            pthread_join(p->threads[i - 1], NULL);
+            ma_thread_join(p->threads[i - 1]);
         }
     }
     free(p->threads);
     free(p->args);
-    pthread_mutex_destroy(&p->mu);
-    pthread_cond_destroy(&p->cv_work);
-    pthread_cond_destroy(&p->cv_done);
+    ma_mutex_destroy(&p->mu);
+    ma_cond_destroy(&p->cv_work);
+    ma_cond_destroy(&p->cv_done);
     free(p);
 }
 
@@ -158,21 +170,21 @@ static void pool_dispatch(MaWorkerPool *p, int count, int chunk, bool steal, MaW
         return;
     }
 
-    pthread_mutex_lock(&p->mu);
+    ma_mutex_lock(&p->mu);
     p->fn = fn;
     p->ctx = ctx;
     p->count = count;
     p->chunk = (chunk >= 1) ? chunk : 1;
     p->use_steal = steal;
-    __atomic_store_n(&p->next_idx, 0, __ATOMIC_RELEASE);
+    ma_atomic_store_release(&p->next_idx, 0);
     p->pending = p->nthreads - 1;
     p->gen++;
-    pthread_cond_broadcast(&p->cv_work);
-    pthread_mutex_unlock(&p->mu);
+    ma_cond_broadcast(&p->cv_work);
+    ma_mutex_unlock(&p->mu);
 
     if (steal) {
         for (;;) {
-            int s = __atomic_fetch_add(&p->next_idx, p->chunk, __ATOMIC_RELAXED);
+            int s = ma_atomic_fetch_add(&p->next_idx, p->chunk);
             if (s >= count) break;
             int e = s + p->chunk;
             if (e > count) e = count;
@@ -184,11 +196,11 @@ static void pool_dispatch(MaWorkerPool *p, int count, int chunk, bool steal, MaW
         if (s < e) fn(ctx, s, e, 0);
     }
 
-    pthread_mutex_lock(&p->mu);
+    ma_mutex_lock(&p->mu);
     while (p->pending > 0) {
-        pthread_cond_wait(&p->cv_done, &p->mu);
+        ma_cond_wait(&p->cv_done, &p->mu);
     }
-    pthread_mutex_unlock(&p->mu);
+    ma_mutex_unlock(&p->mu);
 }
 
 void ma_pool_run(MaWorkerPool *p, int count, MaWorkFn fn, void *ctx) {
