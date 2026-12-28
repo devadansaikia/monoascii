@@ -49,7 +49,7 @@ Same frame, different presets. Of course you can tweak every value and save your
 
 Generic wallpapers start feeling boring at some point, and it's a hassle to find genuinely good ASCII ones, especially live wallpapers. MonoASCII takes an image or a video and redraws it in ASCII, monochrome or color, sharp enough to actually sit behind your windows.
 
-It comes in two flavors: **`monoascii`** is the CLI tool for quick generation, and **`monoascii-studio`** is a desktop app for editing with a real-time preview until it's exactly to your taste. You can then export it as an image or a video.
+It comes in two flavors: **`monoascii`** is the CLI tool for quick generation, and **`monoascii-studio`** is a desktop app for editing with a real-time preview until it matches exactly to your taste. You can then export it as an image or a video.
 
 ## What's in it
 
