@@ -83,6 +83,60 @@ try {
         "src\main.c"
     )
 
+    # Derive version from studio/Cargo.toml so monoascii.exe and monoascii-studio.exe stay aligned.
+    $version = "0.1.0"
+    $cargoToml = Join-Path $RepoRoot "studio\Cargo.toml"
+    if (Test-Path $cargoToml) {
+        $match = Select-String -Path $cargoToml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($match) {
+            $version = $match.Matches[0].Groups[1].Value
+        }
+    }
+    $verParts = $version.Split('.')
+    $vMaj = if ($verParts.Length -ge 1) { [int]$verParts[0] } else { 0 }
+    $vMin = if ($verParts.Length -ge 2) { [int]$verParts[1] } else { 1 }
+    $vPat = if ($verParts.Length -ge 3) { [int]($verParts[2] -replace '[^0-9].*$', '') } else { 0 }
+
+    $resArgs = @()
+    $rcExe = Get-Command "rc.exe" -ErrorAction SilentlyContinue
+    if ($rcExe) {
+        $rcPath = "build\monoascii.rc"
+        $resPath = "build\monoascii.res"
+        $rcContent = @"
+1 VERSIONINFO
+FILEVERSION $vMaj,$vMin,$vPat,0
+PRODUCTVERSION $vMaj,$vMin,$vPat,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "MonoASCII CLI"
+      VALUE "InternalName", "monoascii"
+      VALUE "OriginalFilename", "monoascii.exe"
+      VALUE "ProductName", "MonoASCII"
+      VALUE "ProductVersion", "$version"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+"@
+        Set-Content -Path $rcPath -Value $rcContent -Encoding ASCII
+        Write-Host "Compiling Windows version resource ($rcPath, version $version)..."
+        & $rcExe.Source /nologo "/fo$resPath" $rcPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "rc.exe failed with exit code $LASTEXITCODE"
+        }
+        $resArgs = @($resPath)
+    } else {
+        Write-Warning "rc.exe not found on PATH; building monoascii.exe without VS_VERSION_INFO resource."
+    }
+
     $clArgs = @(
         "/nologo",
         "/std:c11",
@@ -95,7 +149,7 @@ try {
         "/Febuild\monoascii.exe"
     ) + $sources + @(
         "/link"
-    ) + $libPaths + $libs + @(
+    ) + $resArgs + $libPaths + $libs + @(
         "user32.lib"
     )
 

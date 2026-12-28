@@ -68,6 +68,7 @@ It comes in two flavors: **`monoascii`** is the CLI tool for quick generation, a
 Grab prebuilt binaries from the [latest GitHub Release](https://github.com/devadansaikia/monoascii/releases/latest):
 
 - **Windows:** Download `monoascii-windows-x86_64.zip`, unzip, and double-click `monoascii-studio.exe` (or run `monoascii.exe` from PowerShell). No extra libraries needed. For video support, run `winget install Gyan.FFmpeg`.
+  *Heads-up: `v0.1.0` Windows binaries are currently unsigned (see our [Code signing policy](SIGNING.md)). On SmartScreen, click **More info** → **Run anyway**; if Smart App Control blocks them, build from source or wait for signed releases.*
 - **Linux (x86-64):** Download `monoascii-linux-x86_64.tar.gz` and extract `monoascii` and `monoascii-studio` into `~/.local/bin/` (plus `ffmpeg` for video).
 - **macOS (Apple Silicon):** Download `monoascii-macos-arm64.tar.gz`, install runtime libs via `brew install freetype libpng jpeg-turbo webp` (plus `ffmpeg` for video), and run `xattr -cr monoascii monoascii-studio` once since the binaries are unsigned.
 
@@ -415,3 +416,5 @@ MonoASCII is made for personal use and community work, under the [MonoASCII Non-
 - Rebranded versions need meaningful changes, plus credit to the developer and a link to this repo.
 
 Third-party libraries keep their own licenses. Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved. This software is based in part on the work of the Independent JPEG Group.
+
+See the [Code signing policy](SIGNING.md) for binary provenance, verification, and release signing details.

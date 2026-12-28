@@ -188,13 +188,19 @@ fn embed_windows_icon(root_dir: &std::path::Path) {
     let rc_path = out_dir.join("monoascii_studio.rc");
     let res_path = out_dir.join("monoascii_studio.res");
 
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let mut parts = pkg_ver.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
+    let v_maj = parts.next().unwrap_or(0);
+    let v_min = parts.next().unwrap_or(1);
+    let v_pat = parts.next().unwrap_or(0);
+
     // Forward slashes are accepted cleanly by rc.exe and avoid backslash escaping pitfalls.
     let icon_rc = icon_path.display().to_string().replace('\\', "/");
     let rc_content = format!(
         "1 ICON \"{icon_rc}\"\n\
 1 VERSIONINFO\n\
-FILEVERSION 0,1,0,0\n\
-PRODUCTVERSION 0,1,0,0\n\
+FILEVERSION {v_maj},{v_min},{v_pat},0\n\
+PRODUCTVERSION {v_maj},{v_min},{v_pat},0\n\
 FILEOS 0x40004\n\
 FILETYPE 0x1\n\
 BEGIN\n\
@@ -206,7 +212,7 @@ BEGIN\n\
       VALUE \"InternalName\", \"monoascii-studio\"\n\
       VALUE \"OriginalFilename\", \"monoascii-studio.exe\"\n\
       VALUE \"ProductName\", \"MonoASCII Studio\"\n\
-      VALUE \"ProductVersion\", \"0.1.0\"\n\
+      VALUE \"ProductVersion\", \"{pkg_ver}\"\n\
     END\n\
   END\n\
   BLOCK \"VarFileInfo\"\n\
