@@ -55,7 +55,7 @@ jobs:
 
   build-macos:
     name: Build macOS (ARM64)
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
 

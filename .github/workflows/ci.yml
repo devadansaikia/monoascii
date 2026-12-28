@@ -46,8 +46,8 @@ jobs:
           cargo build --release
 
   macos:
-    name: macOS (macos-latest ARM64)
-    runs-on: macos-latest
+    name: macOS (macos-15 ARM64)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
 
